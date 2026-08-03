@@ -27,6 +27,8 @@
 , workspace ? null
   # Host directory holding agent credentials, mounted separately from the
   # workspace so they are not reachable from the tree the agent edits.
+  # Mounted read-only as a *source* and copied into a small persistent volume
+  # on first boot -- see the credentials seeding service below for why.
 , credentialsDir ? null
 , vcpu ? 4
 , mem ? 4096
@@ -104,20 +106,30 @@ nixpkgs.lib.nixosSystem {
         }
         ++ lib.optional (credentialsDir != null) {
           source = credentialsDir;
-          mountPoint = "/var/lib/agent-credentials";
+          mountPoint = "/run/agent-credentials-src";
           tag = "credentials";
           proto = "9p";
+          readOnly = true;
         };
 
         # Root is a tmpfs, so the VM is ephemeral by construction: only the
         # shares above and the volume below survive a shutdown. Add a /var or
         # /home volume here if a project needs real persistence.
         writableStoreOverlay = "/nix/.rw-store";
-        volumes = [{
-          image = "${stateDir}/store-overlay.img";
-          mountPoint = "/nix/.rw-store";
-          size = 4096;
-        }];
+        volumes = [
+          {
+            image = "${stateDir}/store-overlay.img";
+            mountPoint = "/nix/.rw-store";
+            size = 4096;
+          }
+        ]
+        # A real block device, not a share, so the agent's config dir has
+        # normal uid/gid semantics and survives reboots. See below.
+        ++ lib.optional (credentialsDir != null) {
+          image = "${stateDir}/agent-config.img";
+          mountPoint = "/var/lib/agent-config";
+          size = 512;
+        };
       };
 
       # Pin the host key into the persistent share (see above).
@@ -143,10 +155,39 @@ nixpkgs.lib.nixosSystem {
         users.nixos = ../home/common.nix;
       };
 
+      # Credentials are staged, not used in place. A 9p share squashes
+      # ownership to 0:0 in the guest while keeping the host's mode bits, so a
+      # 0700 host directory is root-only inside the VM and a 0600 file is
+      # unreadable to the agent -- making it usable in place would mean marking
+      # every secret world-readable. Instead the share is mounted read-only as
+      # a source and copied once into the volume above, which is a real block
+      # device with normal ownership. Writes (OAuth refresh) then work and
+      # persist. To re-seed from the host, delete agent-config.img.
+      systemd.services.agent-credentials-init = lib.mkIf (credentialsDir != null) {
+        description = "Seed agent credentials from the host share";
+        wantedBy = [ "multi-user.target" ];
+        before = [ "systemd-user-sessions.service" ];
+        unitConfig.RequiresMountsFor = [ "/var/lib/agent-config" "/run/agent-credentials-src" ];
+        serviceConfig = {
+          Type = "oneshot";
+          RemainAfterExit = true;
+        };
+        script = ''
+          # Sentinel rather than an emptiness test: a fresh ext4 volume always
+          # contains lost+found.
+          if [ ! -e /var/lib/agent-config/.seeded ]; then
+            cp -aT /run/agent-credentials-src /var/lib/agent-config
+            touch /var/lib/agent-config/.seeded
+          fi
+          chown -R nixos:users /var/lib/agent-config
+          chmod 700 /var/lib/agent-config
+        '';
+      };
+
       # Stapelberg's approach: point the agent at a credentials directory
-      # mounted from the host rather than baking secrets into the image.
+      # rather than baking secrets into the image.
       environment.sessionVariables = lib.mkIf (credentialsDir != null) {
-        CLAUDE_CONFIG_DIR = "/var/lib/agent-credentials";
+        CLAUDE_CONFIG_DIR = "/var/lib/agent-config";
       };
 
       # Without this systemd tries to unmount /nix/store during shutdown and
