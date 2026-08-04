@@ -24,28 +24,38 @@ sudo nixos-rebuild switch --flake ~/nixos-config#nixos
 
 ## Agent VMs
 
-Each VM takes a unique `id`, which derives its MAC address and its forwarded
-host SSH port (`2200 + id`). Add one in `flake.nix`:
+VMs are declared once in `vms/registry.nix`, which both `flake.nix` and
+`modules/microvm-host.nix` read. A unique `id` derives the guest IP
+(`10.42.0.<id>`), the MAC, the TAP name (`vm-<name>`) and the host SSH port
+(`2200 + id`):
 
 ```nix
-agent-myproject = mkAgentVm {
-  name = "myproject";
-  id = 2;
-  workspace = "/home/nixos/src/myproject";      # optional, shared read-write
-  credentialsDir = "/home/nixos/.agent-creds";  # optional
+myproject = {
+  id = 3;
+  vcpu = 8;
+  mem = 8192;
+  workspaceVolumeSize = 8192;                   # clone the repo inside the VM
+  credentialsDir = "/home/nixos/.agent-credentials/myproject";
 };
 ```
 
-Create its state directory, then boot it:
+Rebuild the host, then start it (systemd, not `nix run` — TAP and virtiofsd
+need root):
 
 ```sh
-mkdir -p ~/.local/share/agent-vms/myproject/ssh-host-keys
-nix run .#agent-myproject      # foreground; Ctrl-A X quits qemu
-ssh -p 2202 nixos@127.0.0.1
+sudo nixos-rebuild switch --flake ~/nixos-config#nixos
+sudo systemctl start microvm@agent-myproject
+ssh -p 2203 nixos@127.0.0.1        # also localhost:2203 from Windows
 ```
 
-Per-VM host state (SSH host keys, store overlay image) lives in
-`~/.local/share/agent-vms/<name>/`.
+Per-VM host state (SSH host keys, volumes) lives in `/var/lib/agent-vms/<name>/`.
+
+### Watching what a sandbox does
+
+```sh
+journalctl -kf | grep agent-egress      # new outbound connections
+journalctl -u dnsmasq -f                # DNS queries, i.e. domains
+```
 
 ### Properties
 
@@ -60,6 +70,12 @@ Per-VM host state (SSH host keys, store overlay image) lives in
 
 Step 1 (done): qemu + user-mode networking + 9p shares, running unprivileged.
 
-Step 2 (not yet): cloud-hypervisor + virtiofs + TAP on a bridge under
-`microvm.vms`, with nftables egress logging, DNS query logging, and a host-side
-`systemd-socket-proxyd` per VM for reachability from Windows.
+Step 2 (done, pending first boot): cloud-hypervisor + virtiofs + TAP on
+`br-agents` (10.42.0.0/24) under `microvm.vms`, NAT out via `eth0`, nftables
+connection logging, dnsmasq query logging, and a `systemd-socket-proxyd` per VM
+for reachability from Windows.
+
+Not yet: default-deny egress. The nftables chain is observe-only
+(`policy accept`). An explicit HTTP proxy is the natural next step, since
+allowlisting by IP is unmaintainable and transparent SNI interception is
+reportedly brittle.

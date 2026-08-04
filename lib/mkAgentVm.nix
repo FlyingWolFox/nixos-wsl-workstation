@@ -4,27 +4,33 @@
 # the bridge IP -- so adding a project can't collide with an existing one.
 # Stapelberg calls manual IP tracking out as a live annoyance; this avoids it.
 #
-# STEP 1 (current): qemu + user-mode networking + 9p shares.
-#   This combination runs completely unprivileged, so `nix run .#agent-<name>`
-#   works without root. Two upstream constraints force it:
-#     - cloud-hypervisor cannot do user-mode networking at all; it throws
-#       "Unsupported interface type" for anything but tap/macvtap
-#       (lib/runners/cloud-hypervisor.nix).
-#     - virtiofs needs a separate virtiofsd service, whereas 9p is built into
-#       the hypervisor (doc/src/shares.md).
-#   TAP additionally needs CAP_NET_ADMIN, because microvm.nix runs
-#   `ip tuntap add` in its generated tap-up script.
+# STEP 2 (current): cloud-hypervisor + virtiofs + TAP on a bridge, started by
+# systemd via microvm.vms on the host. All three need privileges, which is why
+# these VMs are no longer runnable with a bare `nix run`:
+#   - TAP needs CAP_NET_ADMIN; microvm.nix runs `ip tuntap add` in its
+#     generated tap-up script (nixos-modules/microvm/interfaces.nix).
+#   - virtiofs needs a separate virtiofsd daemon, which microvm.nix runs from
+#     microvm-virtiofsd@.service with no User= -- i.e. as root.
+#   - cloud-hypervisor rejects every interface type except tap/macvtap, and
+#     accepts only virtiofs shares (lib/runners/cloud-hypervisor.nix).
+# In exchange: virtiofs is faster than 9p and maps ownership properly, and all
+# guest egress crosses the host bridge where it can be logged and filtered.
 #
-# STEP 2 (not yet): cloud-hypervisor + virtiofs + TAP on a bridge, launched via
-# microvm.vms under systemd, with nftables egress logging and a host-side
-# systemd-socket-proxyd per VM for reachability from Windows.
+# Host-side counterpart (bridge, NAT, nftables logging, DNS logging, the
+# per-VM socket proxy for Windows) lives in modules/microvm-host.nix.
 { inputs, nixpkgs, system }:
 
 { name
 , id
   # Host directory shared read-write into the guest at the same path, so the
-  # agent edits real files. Set to null for a VM with no project.
+  # agent edits real files. Set to null to keep the host tree out of the VM
+  # entirely and clone into workspaceVolumeSize instead.
 , workspace ? null
+  # Size in MiB of a persistent volume for in-guest work. Use this instead of
+  # `workspace` when the repo is cloned inside the VM (origin removed) so the
+  # clone survives reboots -- the root filesystem is a tmpfs.
+, workspaceVolumeSize ? null
+, workspaceMountPoint ? "/home/nixos/work"
   # Host directory holding agent credentials, mounted separately from the
   # workspace so they are not reachable from the tree the agent edits.
   # Mounted read-only as a *source* and copied into a small persistent volume
@@ -32,14 +38,15 @@
 , credentialsDir ? null
 , vcpu ? 4
 , mem ? 4096
-  # Overridable because 2200+ is a range people use for ad-hoc relays -- a
-  # stale `socat TCP-LISTEN:2201` was enough to stop this VM from starting,
-  # since qemu cannot bind an already-taken forward port.
+  # Consumed by modules/microvm-host.nix for the socket proxy, not by the guest.
+  # Overridable because 2200+ is a range ad-hoc relays land on -- a stale
+  # `socat TCP-LISTEN:2201` once stopped a VM from starting.
 , hostSshPort ? (2200 + id)
-  # Per-VM host state that must outlive the VM (SSH host keys, store overlay).
-  # Under $HOME because step 1 runs the VM as an unprivileged user; step 2
-  # moves this to /var/lib once systemd owns the lifecycle.
-, stateDir ? "/home/nixos/.local/share/agent-vms/${name}"
+  # Per-VM host state that must outlive the VM (SSH host keys, volumes).
+  # Root-owned now that systemd owns the VM lifecycle.
+, stateDir ? "/var/lib/agent-vms/${name}"
+  # Must match modules/microvm-host.nix.
+, subnet ? "10.42.0"
 , extraModules ? [ ]
 }:
 
@@ -59,23 +66,25 @@ nixpkgs.lib.nixosSystem {
       networking.hostName = "agent-${name}";
 
       microvm = {
-        hypervisor = "qemu";
+        hypervisor = "cloud-hypervisor";
         inherit vcpu mem;
 
+        # TAP rather than user-mode: every packet now crosses the host bridge,
+        # which is the only place egress can be logged or filtered. The device
+        # name is what modules/microvm-host.nix matches on to attach it.
+        # No forwardPorts here -- qemu.nix asserts it only works with user-mode
+        # networking, so reachability comes from the host-side socket proxy.
         interfaces = [{
-          type = "user";
-          id = "eth0";
+          type = "tap";
+          id = "vm-${name}";
           mac = "02:00:00:00:00:${hexId}";
         }];
 
-        # Only valid with user-mode networking -- qemu.nix asserts
-        # "forwardPortsOptions only running with user network". Step 2 replaces
-        # this with a host-side socket proxy onto the bridge.
-        forwardPorts = [{
-          from = "host";
-          host.port = hostSshPort;
-          guest.port = 22;
-        }];
+        # Lets cloud-hypervisor report readiness back over systemd-notify, so
+        # `systemctl start microvm@agent-<name>` blocks until the guest is
+        # actually up rather than just until the process launched.
+        # CIDs 0-2 are reserved (hypervisor / loopback / host).
+        vsock.cid = 100 + id;
 
         shares = [
           # The load-bearing share: the guest reads the host's store, so
@@ -86,7 +95,7 @@ nixpkgs.lib.nixosSystem {
             source = "/nix/store";
             mountPoint = "/nix/.ro-store";
             tag = "ro-store";
-            proto = "9p";
+            proto = "virtiofs";
           }
           # SSH host keys must outlive the VM. Without this the ephemeral root
           # regenerates them every boot and VS Code Remote-SSH refuses to
@@ -95,20 +104,20 @@ nixpkgs.lib.nixosSystem {
             source = "${stateDir}/ssh-host-keys";
             mountPoint = "/etc/ssh/host-keys";
             tag = "ssh-keys";
-            proto = "9p";
+            proto = "virtiofs";
           }
         ]
         ++ lib.optional (workspace != null) {
           source = workspace;
           mountPoint = workspace;
           tag = "workspace";
-          proto = "9p";
+          proto = "virtiofs";
         }
         ++ lib.optional (credentialsDir != null) {
           source = credentialsDir;
           mountPoint = "/run/agent-credentials-src";
           tag = "credentials";
-          proto = "9p";
+          proto = "virtiofs";
           readOnly = true;
         };
 
@@ -129,8 +138,33 @@ nixpkgs.lib.nixosSystem {
           image = "${stateDir}/agent-config.img";
           mountPoint = "/var/lib/agent-config";
           size = 512;
+        }
+        # Persistent home for a repo cloned inside the VM. Without this the
+        # clone lives on the tmpfs root and is lost on every shutdown.
+        ++ lib.optional (workspaceVolumeSize != null) {
+          image = "${stateDir}/workspace.img";
+          mountPoint = workspaceMountPoint;
+          size = workspaceVolumeSize;
         };
       };
+
+      # Static addressing on the bridge. networking.useNetworkd is safe here --
+      # unlike on the WSL host, nothing else manages this guest's interfaces.
+      networking.useNetworkd = true;
+      networking.useDHCP = false;
+      systemd.network.networks."10-lan" = {
+        matchConfig.Name = "en* eth*";
+        address = [ "${subnet}.${toString id}/24" ];
+        gateway = [ "${subnet}.1" ];
+        # The host's resolver, so every lookup the agent makes is logged.
+        dns = [ "${subnet}.1" ];
+      };
+
+      # A volume is a bare block device; give the agent ownership of its work
+      # directory once it is mounted.
+      systemd.tmpfiles.rules = lib.mkIf (workspaceVolumeSize != null) [
+        "d ${workspaceMountPoint} 0700 nixos users -"
+      ];
 
       # Pin the host key into the persistent share (see above).
       services.openssh.hostKeys = [{
