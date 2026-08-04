@@ -66,14 +66,39 @@ journalctl -u dnsmasq -f                # DNS queries, i.e. domains
 - **Stable host keys**: persisted to the state directory, so VS Code
   Remote-SSH does not trip `REMOTE HOST IDENTIFICATION HAS CHANGED`.
 
+### External dependency: Ubuntu's firewalld
+
+**All WSL2 distros share one network namespace.** The Ubuntu distro on this
+machine runs `firewalld`, whose `filter_INPUT` and `filter_FORWARD` chains sit
+at nftables priority `filter + 10` — i.e. *after* NixOS's `nixos-fw` at
+priority `filter`. A later `reject` beats an earlier `accept`, so **Ubuntu's
+firewalld overrides this machine's `networking.firewall` for anything not
+arriving on `lo`**, and it recreates its table on every WSL start.
+
+Symptom when this bites: guests can ping `10.42.0.1` (firewalld's public zone
+permits ICMP) but every TCP/UDP connection to the host or the internet fails
+with `EHOSTUNREACH` / `host unreachable`, and `dnsmasq` logs no queries.
+
+The sandbox subnet must be exempted, from **Ubuntu**:
+
+```sh
+sudo firewall-cmd --permanent --zone=trusted --change-interface=br-agents
+sudo firewall-cmd --permanent --zone=trusted --add-source=10.42.0.0/24
+sudo firewall-cmd --reload
+```
+
+Note this does *not* restore the host's own `allowedTCPPorts` (7598, 8386,
+22000) from the LAN — those stay blocked by firewalld's default `public` zone.
+Disabling firewalld in Ubuntu would make `nixos-fw` authoritative instead.
+
 ### Status
 
 Step 1 (done): qemu + user-mode networking + 9p shares, running unprivileged.
 
-Step 2 (done, pending first boot): cloud-hypervisor + virtiofs + TAP on
+Step 2 (done, verified booting): cloud-hypervisor + virtiofs + TAP on
 `br-agents` (10.42.0.0/24) under `microvm.vms`, NAT out via `eth0`, nftables
 connection logging, dnsmasq query logging, and a `systemd-socket-proxyd` per VM
-for reachability from Windows.
+for reachability from Windows. Requires the firewalld exemption above.
 
 Not yet: default-deny egress. The nftables chain is observe-only
 (`policy accept`). An explicit HTTP proxy is the natural next step, since
