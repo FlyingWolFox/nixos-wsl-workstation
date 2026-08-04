@@ -165,6 +165,16 @@ nixpkgs.lib.nixosSystem {
         dns = [ "${subnet}.1" ];
       };
 
+      # Close an observability hole: systemd-resolved ships with fallback
+      # servers (1.1.1.1, 8.8.8.8). If the host resolver were ever unavailable
+      # the sandbox would quietly resolve via Cloudflare/Google instead, and
+      # nothing would appear in the host's query log. The host resolver must be
+      # the only way out.
+      # An empty *string*, not an empty list: a list produces no directive at
+      # all, leaving resolved's compiled-in defaults active. systemd treats a
+      # bare `FallbackDNS=` as "reset the list to empty".
+      services.resolved.settings.Resolve.FallbackDNS = "";
+
       # A volume is a bare block device; give the agent ownership of its work
       # directory once it is mounted.
       systemd.tmpfiles.rules = lib.mkIf (workspaceVolumeSize != null) [
