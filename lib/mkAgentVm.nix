@@ -124,10 +124,15 @@ nixpkgs.lib.nixosSystem {
         # Root is a tmpfs, so the VM is ephemeral by construction: only the
         # shares above and the volume below survive a shutdown. Add a /var or
         # /home volume here if a project needs real persistence.
+        # Image paths are deliberately RELATIVE. microvm@.service runs as
+        # User=microvm with WorkingDirectory=/var/lib/microvms/<vm>, a
+        # directory microvm.nix creates owned by microvm:kvm. Absolute paths
+        # into our own root-owned state directory failed with
+        # "touch: cannot touch '...store-overlay.img': Permission denied".
         writableStoreOverlay = "/nix/.rw-store";
         volumes = [
           {
-            image = "${stateDir}/store-overlay.img";
+            image = "store-overlay.img";
             mountPoint = "/nix/.rw-store";
             size = 4096;
           }
@@ -135,14 +140,14 @@ nixpkgs.lib.nixosSystem {
         # A real block device, not a share, so the agent's config dir has
         # normal uid/gid semantics and survives reboots. See below.
         ++ lib.optional (credentialsDir != null) {
-          image = "${stateDir}/agent-config.img";
+          image = "agent-config.img";
           mountPoint = "/var/lib/agent-config";
           size = 512;
         }
         # Persistent home for a repo cloned inside the VM. Without this the
         # clone lives on the tmpfs root and is lost on every shutdown.
         ++ lib.optional (workspaceVolumeSize != null) {
-          image = "${stateDir}/workspace.img";
+          image = "workspace.img";
           mountPoint = workspaceMountPoint;
           size = workspaceVolumeSize;
         };
