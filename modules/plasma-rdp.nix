@@ -29,10 +29,20 @@
 { config, lib, pkgs, ... }:
 
 let
-  # Geometry of the virtual monitor krdp asks KWin for. The RDP client scales
-  # the picture; KWin does not follow the client's window size.
-  width = 1920;
-  height = 1200;
+  # Geometry of the virtual monitor krdp asks KWin for, in pixels at scale 1.
+  # Every stage (llvmpipe compositing, colour conversion, x264, decoding)
+  # costs in proportion to this. 1536x960 shown full screen on a 1920x1200
+  # panel looks like 125% scaling and costs 36% less than native. Measured
+  # with a continuously updating screen: 1536x960 ~16 fps, 1280x800 ~19 fps
+  # (the rest of the frame time is fixed per-frame overhead, see the KWin
+  # drop-in below), so smaller buys little and looks soft.
+  #
+  # Do not change the display scale inside the session: krdp maps pointer
+  # coordinates assuming scale 1, so any other scale offsets every click. And
+  # asking KWin for a scale here does not work either: it multiplies the pixel
+  # size instead (1920x1200@1.25 produced a 2400x1500 output at scale 1).
+  width = 1536;
+  height = 960;
   # Not 3389: that port belongs to the Windows RDP service, and mstsc refuses
   # localhost on it anyway.
   rdpPort = 3390;
@@ -61,6 +71,10 @@ in
               # Local, not yet upstream: virtual-monitor streams never record
               # their size, so all pointer coordinates scaled to 0,0.
               ./patches/krdp-virtual-monitor-stream-size.patch
+              # Local: mstsc suspends frame acknowledgements; 6.6 then derives
+              # an ever-growing backlog and requests ~1 fps. Also logs the
+              # requested rate at debug level.
+              ./patches/krdp-suspended-frame-ack.patch
             ];
           });
         }
@@ -188,6 +202,12 @@ in
     # The session environment may select the d3d12 driver for applications;
     # KWin's EGL-on-GBM path over vgem only works with llvmpipe.
     environment.GALLIUM_DRIVER = "llvmpipe";
+    # llvmpipe rasterizer threads. Measured on this hybrid CPU with a
+    # continuously updating 1536x960 screen: 14 threads 14 fps at 700% CPU,
+    # 8 threads 15 fps at 600%, 4 threads 16 fps at 340%, 2 threads 11 fps at
+    # 190%. The frame is done when the slowest tile is done, so the slowest cores
+    # set the pace whatever the count; 4 keeps the fps and frees the rest.
+    environment.LP_NUM_THREADS = "4";
     serviceConfig.ExecStart = [
       ""
       "${lib.getBin pkgs.kdePackages.kwin}/bin/kwin_wayland_wrapper --xwayland --virtual --width ${toString width} --height ${toString height} --no-lockscreen"

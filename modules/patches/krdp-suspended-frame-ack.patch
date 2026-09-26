@@ -1,0 +1,28 @@
+--- a/src/VideoStream.cpp	2026-09-26 13:52:12.188581849 +0000
++++ b/src/VideoStream.cpp	2026-09-26 13:52:12.205519778 +0000
+@@ -376,10 +376,14 @@
+     }
+ 
+     if (frameAcknowledge->queueDepth & SUSPEND_FRAME_ACKNOWLEDGEMENT) {
+-        qDebug() << "suspend frame ack";
++        // The client (mstsc does this) stops acknowledging frames from here on,
++        // so totalFramesDecoded goes stale. Stop deriving a backlog from it or
++        // the requested frame rate decays towards 1 fps.
++        qCDebug(KRDP) << "suspend frame ack";
++        d->frameDelay = 0;
++    } else {
++        d->frameDelay = d->encodedFrames - frameAcknowledge->totalFramesDecoded;
+     }
+-
+-    d->frameDelay = d->encodedFrames - frameAcknowledge->totalFramesDecoded;
+     d->pendingFrames.erase(itr);
+ 
+     return CHANNEL_RC_OK;
+@@ -530,6 +534,7 @@
+ 
+     if (frameRate != d->requestedFrameRate) {
+         d->requestedFrameRate = frameRate;
++        qCDebug(KRDP) << "requested frame rate" << frameRate << "rtt ms" << rtt.count() << "frame delay" << d->frameDelay.load() << "encoded frames" << d->encodedFrames.load();
+         Q_EMIT requestedFrameRateChanged();
+     }
+ }
