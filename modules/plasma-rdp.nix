@@ -13,11 +13,17 @@
 # units, including plasma-kwin_wayland.service, which the drop-in below points
 # at the virtual backend.
 #
-# Rendering is software only (llvmpipe). WSL exposes /dev/dxg but no GPU DRM
-# node, and wsl.useWindowsDriver (Mesa d3d12) has hard-crashed the Intel driver
-# on this machine before, so it stays off. KWin still needs *a* DRM device to
-# offer OpenGL compositing, and its screencast (which krdp relies on) refuses
-# software compositing, so the kernel's vgem module provides a virtual one.
+# Rendering: KWin composites with llvmpipe. WSL exposes /dev/dxg but no GPU
+# DRM node; KWin still needs *a* DRM device to offer OpenGL compositing, and
+# its screencast (which krdp relies on) refuses software compositing, so the
+# kernel's vgem module provides a virtual one. Mesa's d3d12 driver (the
+# Windows GPU through /dev/dxg) cannot back that GBM/vgem path, but it does
+# pass eglinfo/glxinfo as an ordinary Wayland client, so the launcher can hand
+# it to applications (gpuApps below, off by default) while KWin and krdp stay
+# pinned to llvmpipe. It needs
+# /run/opengl-driver/lib on the library path to find libd3d12.so (nothing on
+# NixOS-WSL puts it there); wsl.useWindowsDriver in configuration.nix links
+# the Windows libraries in.
 #
 # Host-only: the agent VMs have no use for a desktop.
 { config, lib, pkgs, ... }:
@@ -31,6 +37,11 @@ let
   # localhost on it anyway.
   rdpPort = 3390;
   user = config.wsl.defaultUser;
+  # Mesa's d3d12 driver for applications (see the header). Off: a real Qt
+  # client (plasmashell) lost the device during EGL setup ("D3D12: Removing
+  # Device") and fell back to software, although eglinfo/glxinfo pass. Flip
+  # to true to try again after a Windows GPU driver update.
+  gpuApps = false;
 in
 {
   services.desktopManager.plasma6.enable = true;
@@ -174,6 +185,9 @@ in
     # and the wrapper execs `kwin_wayland` and `Xwayland` by name. Empty here
     # means no PATH line, so the unit inherits the manager's imported PATH.
     path = lib.mkForce [ ];
+    # The session environment may select the d3d12 driver for applications;
+    # KWin's EGL-on-GBM path over vgem only works with llvmpipe.
+    environment.GALLIUM_DRIVER = "llvmpipe";
     serviceConfig.ExecStart = [
       ""
       "${lib.getBin pkgs.kdePackages.kwin}/bin/kwin_wayland_wrapper --xwayland --virtual --width ${toString width} --height ${toString height} --no-lockscreen"
@@ -185,6 +199,22 @@ in
     [Daemon]
     Autolock=false
     LockOnResume=false
+  '';
+
+  # System defaults (overridable per user in ~/.config): every blurred or
+  # translucent pixel is llvmpipe work, and every animation is a burst of
+  # frames through the encoder.
+  environment.etc."xdg/kwinrc".text = ''
+    [Plugins]
+    blurEnabled=false
+    contrastEnabled=false
+    kwin4_effect_translucencyEnabled=false
+    kwin4_effect_squashEnabled=false
+    kwin4_effect_scaleEnabled=false
+  '';
+  environment.etc."xdg/kdeglobals".text = ''
+    [KDE]
+    AnimationDurationFactor=0
   '';
 
   # ---- RDP server ----------------------------------------------------------
@@ -243,6 +273,7 @@ in
     # kpipewire probes VA-API first, which loads Mesa's d3d12 video driver:
     # the one that crashed the Windows GPU driver. Keep it to libx264.
     environment = {
+      GALLIUM_DRIVER = "llvmpipe";
       LIBVA_DRIVER_NAME = "dummy";
       LIBVA_DRIVERS_PATH = "/nonexistent";
       KPIPEWIRE_FORCE_ENCODER = "libx264";
@@ -287,6 +318,14 @@ in
         # WSLg's sockets must not leak into the session: Plasma apps have to
         # talk to our KWin, not to Weston.
         unset DISPLAY WAYLAND_DISPLAY
+        # GPU rendering for applications via Mesa's d3d12 driver (see the
+        # header). startplasma imports this environment into the systemd
+        # user manager, so it reaches every session unit and app; the KWin
+        # and krdp units override GALLIUM_DRIVER back to llvmpipe.
+        ${lib.optionalString gpuApps ''
+          export GALLIUM_DRIVER=d3d12
+          export LD_LIBRARY_PATH=/run/opengl-driver/lib''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
+        ''}
         # startplasma-wayland only cleans up on SIGTERM; a Ctrl-C would leave
         # the whole session running under systemd. Forward INT as TERM, and
         # stop the targets afterwards whatever happened (that is also what
