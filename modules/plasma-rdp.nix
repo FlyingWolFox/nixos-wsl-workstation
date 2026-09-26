@@ -13,29 +13,49 @@
 # units, including plasma-kwin_wayland.service, which the drop-in below points
 # at the virtual backend.
 #
-# Rendering: KWin composites with llvmpipe. WSL exposes /dev/dxg but no GPU
-# DRM node; KWin still needs *a* DRM device to offer OpenGL compositing, and
-# its screencast (which krdp relies on) refuses software compositing, so the
-# kernel's vgem module provides a virtual one. Mesa's d3d12 driver (the
-# Windows GPU through /dev/dxg) cannot back that GBM/vgem path, but it does
-# pass eglinfo/glxinfo as an ordinary Wayland client, so the launcher can hand
-# it to applications (gpuApps below, off by default) while KWin and krdp stay
-# pinned to llvmpipe. It needs
-# /run/opengl-driver/lib on the library path to find libd3d12.so (nothing on
-# NixOS-WSL puts it there); wsl.useWindowsDriver in configuration.nix links
-# the Windows libraries in.
+# Rendering: KWin composites on the Windows GPU through Mesa's d3d12 driver
+# (/dev/dxg, GPU paravirtualization), with llvmpipe as the automatic fallback.
+# WSL exposes no GPU DRM node; KWin still needs *a* DRM device to offer OpenGL
+# compositing, and its screencast (which krdp relies on) refuses software
+# compositing, so the kernel's vgem module provides a virtual one. KWin's
+# virtual backend then wants to render into GBM buffers imported as dmabufs,
+# which the d3d12 driver cannot do (its "dmabufs" are D3D12 shared handles),
+# so kwinGpu below carries a small patch: when no dmabuf swapchain is
+# available the virtual output is rendered into a plain GL texture. The
+# screencast repaints the scene into its own framebuffer anyway. Measured on
+# the same 44 s procedure (client connected, 30 s of a continuously changing
+# window): llvmpipe 427 encoded frames, d3d12 875, and KWin's CPU use dropped
+# from ~340% to ~40%.
+#
+# Two things stood in the way and are handled here:
+# - The d3d12 driver dlopens libd3d12.so/libdxcore.so by name and only
+#   LD_LIBRARY_PATH=/run/opengl-driver/lib makes them visible (nothing on
+#   NixOS-WSL puts them on a default path; wsl.useWindowsDriver in
+#   configuration.nix links them in). Plasma runs kwin_wayland through a
+#   NixOS security wrapper (cap_sys_nice) that scrubs that variable, so the
+#   KWin unit puts the patched package ahead of /run/wrappers/bin. Cost:
+#   KWin cannot raise its thread priority. (An rpath-patched Mesa copy was
+#   tried instead: patchelf 0.15 and 0.18 both produce a libEGL_mesa that
+#   crashes in the loader's relocation; nixpkgs glibc has no ld.so.cache.)
+# - Inside the session, GLX clients on Xwayland crash: DRI3 hands them the vgem
+#   render node, the fallback probes zink, and Mesa's Vulkan device-select
+#   layer segfaults on this compositor. LIBGL_KOPPER_DISABLE=1 in the session
+#   environment skips zink and lands on llvmpipe; Wayland clients were fine.
+#
+# Applications stay on llvmpipe (gpuApps below). Do not flip that lightly:
+# see the note there.
 #
 # Host-only: the agent VMs have no use for a desktop.
 { config, lib, pkgs, ... }:
 
 let
   # Geometry of the virtual monitor krdp asks KWin for, in pixels at scale 1.
-  # Every stage (llvmpipe compositing, colour conversion, x264, decoding)
+  # Every stage (compositing, readback, colour conversion, x264, decoding)
   # costs in proportion to this. 1536x960 shown full screen on a 1920x1200
-  # panel looks like 125% scaling and costs 36% less than native. Measured
-  # with a continuously updating screen: 1536x960 ~16 fps, 1280x800 ~19 fps
-  # (the rest of the frame time is fixed per-frame overhead, see the KWin
-  # drop-in below), so smaller buys little and looks soft.
+  # panel looks like 125% scaling and costs 36% less than native. On llvmpipe
+  # a continuously updating screen gave 1536x960 ~16 fps, 1280x800 ~19 fps;
+  # with the GPU compositing KWin is no longer the bottleneck (see the
+  # header), so smaller buys little and looks soft.
   #
   # Do not change the display scale inside the session: krdp maps pointer
   # coordinates assuming scale 1, so any other scale offsets every click. And
@@ -47,11 +67,35 @@ let
   # localhost on it anyway.
   rdpPort = 3390;
   user = config.wsl.defaultUser;
-  # Mesa's d3d12 driver for applications (see the header). Off: a real Qt
-  # client (plasmashell) lost the device during EGL setup ("D3D12: Removing
-  # Device") and fell back to software, although eglinfo/glxinfo pass. Flip
-  # to true to try again after a Windows GPU driver update.
+  # Mesa's d3d12 driver for applications. Off, and dangerous to turn on: Qt
+  # applications on Wayland with d3d12 lose the D3D12 device deterministically
+  # ("D3D12: Removing Device", then a crash) when a QWidget window composites
+  # a GL child (QQuickWidget, QOpenGLWidget: systemsettings, most KCMs), and
+  # on 2026-09-26 that pattern froze Windows outright (black screen, forced
+  # power-off, nothing in the Windows event log). Plain Qt Quick windows,
+  # QOpenGLWindow, glmark2 and gears were fine, and the same app works under
+  # X11 with EGL. Investigate with a single app at a time, never in a batch,
+  # and expect to reboot.
   gpuApps = false;
+  # KWin with the texture-backed virtual output layer (see the header). A
+  # separate package rather than an overlay on kdePackages.kwin, so nothing
+  # else in Plasma is rebuilt; only kwin_wayland runs from it.
+  kwinGpu = pkgs.kdePackages.kwin.overrideAttrs (old: {
+    patches = (old.patches or [ ]) ++ [ ./patches/kwin-virtual-texture-layer.patch ];
+  });
+  # Probe the Windows GPU once, then start KWin on it or on llvmpipe. The
+  # probe is eglinfo on Mesa's surfaceless platform with the d3d12 driver,
+  # which fails cleanly when libd3d12.so or the adapter is missing.
+  kwinStart = pkgs.writeShellScript "kwin-wayland-gpu-start" ''
+    if GALLIUM_DRIVER=d3d12 ${pkgs.mesa-demos}/bin/eglinfo -B -p surfaceless 2>/dev/null \
+       | grep -q 'renderer: D3D12'; then
+      export GALLIUM_DRIVER=d3d12
+    else
+      echo "kwin-wayland-gpu-start: d3d12 probe failed, compositing on llvmpipe" >&2
+      export GALLIUM_DRIVER=llvmpipe
+    fi
+    exec ${lib.getBin kwinGpu}/bin/kwin_wayland_wrapper "$@"
+  '';
 in
 {
   services.desktopManager.plasma6.enable = true;
@@ -195,22 +239,46 @@ in
 
   systemd.user.services.plasma-kwin_wayland = {
     overrideStrategy = "asDropin";
-    # NixOS would otherwise add Environment=PATH=<coreutils...> to the drop-in,
-    # and the wrapper execs `kwin_wayland` and `Xwayland` by name. Empty here
-    # means no PATH line, so the unit inherits the manager's imported PATH.
+    # NixOS would otherwise add Environment=PATH=<coreutils...> to the drop-in;
+    # the PATH is set explicitly below instead.
     path = lib.mkForce [ ];
-    # The session environment may select the d3d12 driver for applications;
-    # KWin's EGL-on-GBM path over vgem only works with llvmpipe.
-    environment.GALLIUM_DRIVER = "llvmpipe";
-    # llvmpipe rasterizer threads. Measured on this hybrid CPU with a
-    # continuously updating 1536x960 screen: 14 threads 14 fps at 700% CPU,
-    # 8 threads 15 fps at 600%, 4 threads 16 fps at 340%, 2 threads 11 fps at
-    # 190%. The frame is done when the slowest tile is done, so the slowest cores
-    # set the pace whatever the count; 4 keeps the fps and frees the rest.
-    environment.LP_NUM_THREADS = "4";
+    environment = {
+      # kwin_wayland_wrapper execs `kwin_wayland` and `Xwayland` by name.
+      # Plasma installs kwin_wayland as /run/wrappers/bin/kwin_wayland with
+      # cap_sys_nice, and NixOS's wrapper program scrubs LD_LIBRARY_PATH from
+      # the environment before exec, capability or not. With the patched
+      # package first on PATH the wrapper is bypassed and the variable
+      # survives. Cost: KWin cannot raise its thread priority.
+      PATH = "${lib.getBin kwinGpu}/bin:/run/wrappers/bin:/etc/profiles/per-user/${user}/bin:/run/current-system/sw/bin";
+      # Where libd3d12.so, libd3d12core.so and libdxcore.so live (wsl-lib).
+      LD_LIBRARY_PATH = "/run/opengl-driver/lib";
+      # GALLIUM_DRIVER is chosen by the ExecStart probe below: "d3d12" when
+      # the Windows GPU answers, "llvmpipe" otherwise. (Leaving it unset does
+      # not give d3d12 on the GBM path here, and "d3d12" with a failing
+      # driver leaves KWin without OpenGL and thus without a screencast.)
+      # Check which one is in use with
+      #   grep -c d3d12core /proc/$(pgrep -f 'bin/.kwin_wayland' | head -1)/maps
+      # The session environment disables zink for clients (header); KWin
+      # itself must keep the default so the fallback order above holds.
+      LIBGL_KOPPER_DISABLE = "";
+      # KWin times every frame with GL timestamp queries to predict how early
+      # it must start rendering. On d3d12 those queries are slow and report
+      # spans far beyond reality (measured per frame: 6.4 ms rendering,
+      # 53 ms predicted), so KWin rendered two vblanks ahead and every other
+      # frame slipped a vblank. Without the extension it falls back to CPU
+      # timing: 2.2 ms per frame, 15 ms predicted, every frame on its vblank.
+      MESA_EXTENSION_OVERRIDE = "-GL_ARB_timer_query -GL_EXT_timer_query -GL_EXT_disjoint_timer_query";
+      # llvmpipe rasterizer threads, for the fallback. Measured on this
+      # hybrid CPU with a continuously updating 1536x960 screen:
+      # 14 threads 14 fps at 700% CPU, 8 threads 15 fps at 600%, 4 threads
+      # 16 fps at 340%, 2 threads 11 fps at 190%. The frame is done when the
+      # slowest tile is done, so the slowest cores set the pace whatever the count;
+      # 4 keeps the fps and frees the rest.
+      LP_NUM_THREADS = "4";
+    };
     serviceConfig.ExecStart = [
       ""
-      "${lib.getBin pkgs.kdePackages.kwin}/bin/kwin_wayland_wrapper --xwayland --virtual --width ${toString width} --height ${toString height} --no-lockscreen"
+      "${kwinStart} --xwayland --virtual --width ${toString width} --height ${toString height} --no-lockscreen"
     ];
   };
 
@@ -338,10 +406,14 @@ in
         # WSLg's sockets must not leak into the session: Plasma apps have to
         # talk to our KWin, not to Weston.
         unset DISPLAY WAYLAND_DISPLAY
-        # GPU rendering for applications via Mesa's d3d12 driver (see the
-        # header). startplasma imports this environment into the systemd
-        # user manager, so it reaches every session unit and app; the KWin
-        # and krdp units override GALLIUM_DRIVER back to llvmpipe.
+        # startplasma imports this environment into the systemd user manager,
+        # so it reaches every session unit and app. GLX clients on the
+        # session's Xwayland would otherwise crash in Mesa's zink probe (see
+        # the header); the KWin unit clears this again for itself.
+        export LIBGL_KOPPER_DISABLE=1
+        # GPU rendering for applications via Mesa's d3d12 driver. Read the
+        # warning at gpuApps before enabling. The krdp unit pins llvmpipe
+        # regardless.
         ${lib.optionalString gpuApps ''
           export GALLIUM_DRIVER=d3d12
           export LD_LIBRARY_PATH=/run/opengl-driver/lib''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}

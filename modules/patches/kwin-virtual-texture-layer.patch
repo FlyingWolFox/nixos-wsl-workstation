@@ -1,0 +1,106 @@
+--- a/src/backends/virtual/virtual_egl_backend.h	2026-09-26 18:28:13.787786015 +0000
++++ b/src/backends/virtual/virtual_egl_backend.h	2026-09-26 18:28:13.814177141 +0000
+@@ -48,6 +48,11 @@
+     std::shared_ptr<EglSwapchainSlot> m_current;
+     std::unique_ptr<GLRenderTimeQuery> m_query;
+     DamageJournal m_damageJournal;
++    // Fallback when the EGL implementation cannot import the allocator's
++    // dmabufs (Mesa's d3d12 driver on WSL): render into a plain texture.
++    bool m_useSwapchain = true;
++    std::unique_ptr<GLTexture> m_texture;
++    std::unique_ptr<GLFramebuffer> m_framebuffer;
+ };
+ 
+ /**
+--- a/src/backends/virtual/virtual_egl_backend.cpp	2026-09-26 18:28:13.787769438 +0000
++++ b/src/backends/virtual/virtual_egl_backend.cpp	2026-09-26 18:28:13.814283158 +0000
+@@ -40,24 +40,55 @@
+     m_backend->openglContext()->makeCurrent();
+ 
+     const QSize nativeSize = m_output->modeSize();
+-    if (!m_swapchain || m_swapchain->size() != nativeSize) {
+-        m_swapchain = EglSwapchain::create(m_backend->drmDevice()->allocator(), m_backend->openglContext(), nativeSize, DRM_FORMAT_XRGB8888, m_backend->supportedFormats()[DRM_FORMAT_XRGB8888]);
++    if (m_useSwapchain && (!m_swapchain || m_swapchain->size() != nativeSize)) {
++        const auto formats = m_backend->supportedFormats();
++        if (formats.contains(DRM_FORMAT_XRGB8888)) {
++            m_swapchain = EglSwapchain::create(m_backend->drmDevice()->allocator(), m_backend->openglContext(), nativeSize, DRM_FORMAT_XRGB8888, formats[DRM_FORMAT_XRGB8888]);
++        } else {
++            m_swapchain.reset();
++        }
+         if (!m_swapchain) {
+-            return std::nullopt;
++            qCWarning(KWIN_VIRTUAL) << "No dmabuf-backed swapchain available, rendering the virtual output into a plain texture";
++            m_useSwapchain = false;
+         }
+     }
+ 
+-    m_current = m_swapchain->acquire();
+-    if (!m_current) {
+-        return std::nullopt;
++    if (m_useSwapchain) {
++        m_current = m_swapchain->acquire();
++        if (!m_current) {
++            return std::nullopt;
++        }
++    } else {
++        if (!m_texture || m_texture->size() != nativeSize) {
++            m_framebuffer.reset();
++            m_texture = GLTexture::allocate(GL_RGBA8, nativeSize);
++            if (!m_texture) {
++                return std::nullopt;
++            }
++            m_texture->setFilter(GL_LINEAR);
++            m_texture->setWrapMode(GL_CLAMP_TO_EDGE);
++            m_framebuffer = std::make_unique<GLFramebuffer>(m_texture.get());
++            if (!m_framebuffer->valid()) {
++                m_framebuffer.reset();
++                m_texture.reset();
++                return std::nullopt;
++            }
++        }
+     }
+ 
+     m_query = std::make_unique<GLRenderTimeQuery>(m_backend->openglContextRef());
+     m_query->begin();
+ 
++    if (m_useSwapchain) {
++        return OutputLayerBeginFrameInfo{
++            .renderTarget = RenderTarget(m_current->framebuffer()),
++            .repaint = s_bufferAgeEnabled ? m_damageJournal.accumulate(m_current->age(), Region::infinite()) : Region::infinite(),
++        };
++    }
++    // A single persistent buffer: it always holds the previous frame.
+     return OutputLayerBeginFrameInfo{
+-        .renderTarget = RenderTarget(m_current->framebuffer()),
+-        .repaint = s_bufferAgeEnabled ? m_damageJournal.accumulate(m_current->age(), Region::infinite()) : Region::infinite(),
++        .renderTarget = RenderTarget(m_framebuffer.get()),
++        .repaint = s_bufferAgeEnabled ? m_damageJournal.accumulate(1, Region::infinite()) : Region::infinite(),
+     };
+ }
+ 
+@@ -66,7 +97,9 @@
+     m_query->end();
+     frame->addRenderTimeQuery(std::move(m_query));
+     glFlush(); // flush pending rendering commands.
+-    m_swapchain->release(m_current, FileDescriptor{});
++    if (m_swapchain) {
++        m_swapchain->release(m_current, FileDescriptor{});
++    }
+     m_damageJournal.add(damagedDeviceRegion);
+     return true;
+ }
+@@ -85,11 +118,13 @@
+ {
+     m_current.reset();
+     m_swapchain.reset();
++    m_framebuffer.reset();
++    m_texture.reset();
+ }
+ 
+ GLTexture *VirtualEglLayer::texture() const
+ {
+-    return m_current ? m_current->texture().get() : nullptr;
++    return m_current ? m_current->texture().get() : m_texture.get();
+ }
+ 
+ VirtualEglBackend::VirtualEglBackend(VirtualBackend *b)

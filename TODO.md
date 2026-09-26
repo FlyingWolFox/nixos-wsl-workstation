@@ -2,28 +2,42 @@
 
 ## Plasma over RDP (modules/plasma-rdp.nix)
 
-- **KWin: hand the screencast the frame it already rendered.** For every
-  frame KWin 6.6 paints the scene twice, once for the (invisible) virtual
-  output and once into the screencast buffer, then reads it back through the
-  CPU (`OutputScreenCastSource::render` re-paints via its own scene view).
-  `VirtualEglLayer::texture()` already exposes the rendered frame, so a patch
-  could blit that into the stream buffer instead. Expected: roughly half the
-  per-frame work, ~16 -> ~25 fps at 1536x960. Watch out for the cursor: the
-  rendered frame contains it, while the stream sends it as metadata, so it
-  would show twice unless the cursor is hidden on the output or excluded from
-  the blit. Cost: a KWin rebuild (about an hour on this machine).
-- **Hardware acceleration.** Mesa's d3d12 driver works in eglinfo/glxinfo
-  (`LD_LIBRARY_PATH=/run/opengl-driver/lib GALLIUM_DRIVER=d3d12`), but:
-  it cannot back KWin's GBM-over-vgem path; a real Qt client (plasmashell)
-  lost the device during EGL setup and the Windows driver reset (screen
-  blanked); the d3d12 VA-API driver fails to initialise on every device
-  node (`vainfo`, driver init failed, no detail). `gpuApps` in the module
-  is the switch for the application side. Retry after Intel driver updates.
+- **Hardware video encode.** Mesa's d3d12 VA-API driver initialises on the
+  DRM display types once told its name
+  (`LIBVA_DRIVER_NAME=d3d12 LIBVA_DRIVERS_PATH=/run/opengl-driver/lib/dri`
+  plus `LD_LIBRARY_PATH`), offers H.264/HEVC encode entrypoints and runs
+  ffmpeg's `h264_vaapi` at ~170 fps for 1536x960, but every coded buffer
+  comes back with 0 bytes and status 0 (Intel 32.0.101.8860 media UMD
+  `libigd12dxva64.so`, Mesa 26.1.8). Untested: an older Mesa, `hevc_vaapi`
+  with other rate-control modes, newer Intel drivers. Even when it works,
+  kpipewire's VA-API encoder only takes dmabuf frames, so it also needs a
+  memfd upload path. The CPU pipeline (BGRA -> rgbSwapped -> swscale ->
+  x264 veryfast) is at ~30 fps with the GPU compositing; ffmpeg alone does
+  the same conversion at 250-340 fps and x264 at ~80 fps, so there is
+  headroom in kpipewire itself before hardware encode is needed.
+- **Applications on the GPU (`gpuApps`).** Deterministic device loss for Qt
+  widget windows with a GL child on Wayland, and one full Windows freeze
+  (see the note at `gpuApps`). Minimal reproducers (QQuickView, QOpenGLWindow,
+  raw EGL with Qt's exact call order, glmark2) all pass; QOpenGLWidget and
+  QQuickWidget inside a QWidget window fail. Next step if ever resumed: run
+  one variant at a time under gdb with the Mesa d3d12 debug layer, expect a
+  reboot, and keep the user informed via the status file.
+- **Screencast delivers half the compositor rate.** With a 60 fps client
+  KWin runs at a clean 60 Hz (per-frame CSV) but the encoder receives ~32
+  frames/s, whether krdp asks for 60 or 120 (tried: removing krdp's 0.5
+  saturation factor, no change, patch dropped). Something in KWin's
+  `ScreenCastStream` pacing or buffer hand-off skips every other frame;
+  `KWIN_LOG_PERFORMANCE_DATA=1` plus the kpipewire frame statistics are the
+  tools. Related: KWin still paints the scene twice per frame (output plus
+  screencast); cheap on the GPU (2-5 ms).
 - **Direct connection instead of the localhost relay.** mstsc cannot reach
   the WSL address (Ubuntu's firewalld drops it, see the README section on
   the shared network namespace). Measurements say the relay is not the
   bottleneck today (RTT ~1 ms, no backlog).
 - **Upstream.** Report to KDE: krdp virtual-monitor streams never record
-  their size (patches/krdp-virtual-monitor-stream-size.patch) and the
-  frame-ack suspend handling (patches/krdp-suspended-frame-ack.patch).
-  Both are local patches on 6.6.6; 6.7 carries the two upstream ones.
+  their size (patches/krdp-virtual-monitor-stream-size.patch), the
+  frame-ack suspend handling (patches/krdp-suspended-frame-ack.patch), and
+  KWin's virtual backend needing a non-dmabuf render target
+  (patches/kwin-virtual-texture-layer.patch). To Mesa: the device-select
+  Vulkan layer segfaults in its Wayland default-device lookup on a
+  compositor without dmabuf support (hit through zink when GLX falls back).
