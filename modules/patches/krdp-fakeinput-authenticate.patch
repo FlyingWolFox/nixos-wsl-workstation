@@ -1,0 +1,23 @@
+From c6b32c1d5c1ddec42af58464e1d8b889892da2e3 Mon Sep 17 00:00:00 2001
+From: David Edmundson <kde@davidedmundson.co.uk>
+Date: Thu, 2 Apr 2026 16:24:12 +0100
+Subject: [PATCH] fakeinput: Authenticate
+
+This was part of a faux-security mechanism that never went anywhere, but
+it needs to be called for kwin to allow input to work
+---
+ src/PlasmaScreencastV1Session.cpp | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/src/PlasmaScreencastV1Session.cpp b/src/PlasmaScreencastV1Session.cpp
+index 70d8e10b..86b52670 100644
+--- a/src/PlasmaScreencastV1Session.cpp
++++ b/src/PlasmaScreencastV1Session.cpp
+@@ -162,6 +162,7 @@ PlasmaScreencastV1Session::PlasmaScreencastV1Session()
+     , d(std::make_unique<Private>())
+ {
+     d->remoteInterface = new FakeInput();
++    d->remoteInterface->authenticate(QStringLiteral("krdpserver"), QString());
+ }
+ 
+ PlasmaScreencastV1Session::~PlasmaScreencastV1Session()

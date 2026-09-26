@@ -10,6 +10,7 @@ agents.
 | `flake.nix` | Entry point: the `nixos` host and the `agent-*` VMs |
 | `configuration.nix` | WSL host only (WSL options, syncthing, sshd port, gc) |
 | `modules/base.nix` | System config shared by the host **and** every VM |
+| `modules/plasma-rdp.nix` | Host-only: KDE Plasma 6 over RDP |
 | `home.nix` | Home-manager for the host (imports the shared part) |
 | `home/common.nix` | Home-manager shared by the host **and** every VM |
 | `lib/mkAgentVm.nix` | Factory for agent sandbox VMs |
@@ -21,6 +22,38 @@ agents.
 ```sh
 sudo nixos-rebuild switch --flake ~/nixos-config#nixos
 ```
+
+## Plasma desktop over RDP
+
+WSLg cannot host Plasma: its Weston lacks protocols KWin's nested backend
+requires, and it cannot scale a nested window. `modules/plasma-rdp.nix` runs
+KWin on a virtual output and streams it with krdpserver instead.
+
+```sh
+plasma-rdp                      # in any WSL shell; blocks while the session runs
+mstsc /v:localhost:3390         # on Windows; user nixos
+cat ~/.local/state/krdp/password
+```
+
+Rendering is software only, llvmpipe on a `vgem` virtual DRM device (see the
+module header for why the d3d12 driver stays off). WSL-specific fixes in the
+same module:
+
+- `vgem` is loaded by a oneshot service (`boot.kernelModules` is inert under
+  NixOS-WSL) and the DRM nodes are opened to everyone, because `/dev` is
+  shared between WSL distros and Ubuntu's udev also chowns them. Ubuntu now
+  sees `/dev/dri/card0` too.
+- `/tmp/.X11-unix` is a writable sticky tmpfs stacked over WSL's read-only
+  bind mount (made private first, or the mount propagates over WSLg's own
+  socket directory); without it Xwayland cannot start.
+
+- `user@.service` runs in `nixos-user-<uid>.slice`. All WSL2 distros share one
+  cgroup tree, and Ubuntu's systemd already owns
+  `/user.slice/user-1000.slice/user@1000.service`, so ours failed with
+  `Failed to spawn executor: Device or resource busy`. Needs a distro restart
+  (`wsl -t NixOS`) to take effect.
+- WSLg's Wayland socket is linked into `$XDG_RUNTIME_DIR` so ordinary Wayland
+  apps launched from a shell find it.
 
 ## Agent VMs
 

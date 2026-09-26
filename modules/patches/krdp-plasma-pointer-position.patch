@@ -1,0 +1,30 @@
+From 804eb471c431efd7e97450d9312732fb252486a8 Mon Sep 17 00:00:00 2001
+From: Shouvik Kar <auxcorelabs@gmail.com>
+Date: Wed, 10 Jun 2026 13:28:17 +0000
+Subject: [PATCH] Fix pointer position with the Plasma backend
+
+pointer_motion_absolute() takes wl_fixed_t (pixels * 256) but was passed
+raw pixel doubles, so the coordinates were interpreted divided by 256 and
+the cursor was confined to a few pixels in the top-left corner regardless
+of the requested position. A click aimed at a window did not activate it,
+and dragging selected no text.
+
+Wrap the coordinates in wl_fixed_from_double(), matching the axis() calls
+in the same handler.
+---
+ src/PlasmaScreencastV1Session.cpp | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/src/PlasmaScreencastV1Session.cpp b/src/PlasmaScreencastV1Session.cpp
+index 86b52670..c17af02f 100644
+--- a/src/PlasmaScreencastV1Session.cpp
++++ b/src/PlasmaScreencastV1Session.cpp
+@@ -223,7 +223,7 @@ void PlasmaScreencastV1Session::sendEvent(const std::shared_ptr<QEvent> &event)
+         auto me = std::static_pointer_cast<QMouseEvent>(event);
+         auto position = me->position();
+         auto logicalPosition = QPointF{(position.x() / size().width()) * logicalSize().width(), (position.y() / size().height()) * logicalSize().height()};
+-        d->remoteInterface->pointer_motion_absolute(logicalPosition.x(), logicalPosition.y());
++        d->remoteInterface->pointer_motion_absolute(wl_fixed_from_double(logicalPosition.x()), wl_fixed_from_double(logicalPosition.y()));
+         break;
+     }
+     case QEvent::Wheel: {

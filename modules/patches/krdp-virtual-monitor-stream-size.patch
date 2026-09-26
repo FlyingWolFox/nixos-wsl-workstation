@@ -1,0 +1,12 @@
+--- a/src/screencasting.cpp	2026-09-23 20:11:46.637469367 +0000
++++ b/src/screencasting.cpp	2026-09-23 20:11:46.658110439 +0000
+@@ -148,6 +148,9 @@
+ {
+     auto stream = new ScreencastingStream(this);
+     stream->d->init(d->stream_virtual_output(name, resolution.width(), resolution.height(), wl_fixed_from_double(dpr), mode));
++    // Record the logical size like the output/region streams do; without it
++    // the session's logical size stays empty and pointer coordinates scale to 0,0.
++    stream->d->m_size = (QSizeF(resolution) / dpr).toSize();
+     return stream;
+ }
+ 
