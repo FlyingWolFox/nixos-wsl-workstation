@@ -100,15 +100,20 @@ in
   systemd.services.wsl-x11-socket-dir = {
     description = "Writable /tmp/.X11-unix over WSL's read-only one";
     unitConfig = {
-      DefaultDependencies = false;
       ConditionPathExists = "/mnt/wslg/.X11-unix/X0";
       RequiresMountsFor = "/mnt/wslg/.X11-unix /tmp";
     };
     # WSL's own wslg.service and NixOS-WSL's X0 bind touch the same directory;
-    # let them go first, then stack on top.
-    after = [ "wslg.service" "tmp-.X11\\x2dunix-X0.mount" ];
-    before = [ "local-fs.target" ];
-    wantedBy = [ "local-fs.target" ];
+    # let them go first, then stack on top. Not tied to local-fs.target:
+    # wslg.service runs after tmpfiles, which runs after local-fs, so that
+    # made an ordering cycle and systemd dropped this unit at boot. Xwayland
+    # only needs the directory once a session starts, which is much later.
+    after = [
+      "wslg.service"
+      "tmp-.X11\\x2dunix-X0.mount"
+      "systemd-tmpfiles-setup.service"
+    ];
+    wantedBy = [ "multi-user.target" ];
     path = [ pkgs.util-linux pkgs.coreutils ];
     serviceConfig = {
       Type = "oneshot";
