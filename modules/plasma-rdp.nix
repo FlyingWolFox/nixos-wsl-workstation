@@ -400,6 +400,11 @@ in
         fi
         # Another distro's udev (same kernel, same /dev) can re-chown the vgem
         # nodes to its own groups; KWin then silently falls back to QPainter.
+        if [ ! -e /dev/dri/card0 ]; then
+          echo "plasma-rdp: no /dev/dri/card0, vgem is not loaded (systemctl status vgem)." >&2
+          echo "WSL pre-release kernels (2.9.x) are built without DRM at all; use a stable WSL." >&2
+          exit 1
+        fi
         if [ ! -r /dev/dri/card0 ] || [ ! -w /dev/dri/card0 ]; then
           echo "plasma-rdp: /dev/dri/card0 is not accessible (another distro's udev reset it?)." >&2
           echo "Fix with: sudo chmod 666 /dev/dri/card0 /dev/dri/renderD128" >&2
