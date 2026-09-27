@@ -27,6 +27,7 @@
     fish
     man-db
     uv
+    tmux
     # pkgs.system is deprecated in favour of stdenv.hostPlatform.system
     inputs.claude-code.packages.${pkgs.stdenv.hostPlatform.system}.default
 
