@@ -42,8 +42,10 @@
 #   layer segfaults on this compositor. LIBGL_KOPPER_DISABLE=1 in the session
 #   environment skips zink and lands on llvmpipe; Wayland clients were fine.
 #
-# Applications stay on llvmpipe (gpuApps below). Do not flip that lightly:
-# see the note there.
+# Applications stay on llvmpipe (gpuApps below): on this machine any GPU
+# write to a depth/stencil buffer removes the D3D12 device, see the note there.
+# KWin is unaffected because it never uses depth/stencil; an effect that did
+# would hit the same bug.
 #
 # Host-only: the agent VMs have no use for a desktop.
 { config, lib, pkgs, ... }:
@@ -67,15 +69,16 @@ let
   # localhost on it anyway.
   rdpPort = 3390;
   user = config.wsl.defaultUser;
-  # Mesa's d3d12 driver for applications. Off, and dangerous to turn on: Qt
-  # applications on Wayland with d3d12 lose the D3D12 device deterministically
-  # ("D3D12: Removing Device", then a crash) when a QWidget window composites
-  # a GL child (QQuickWidget, QOpenGLWidget: systemsettings, most KCMs), and
-  # on 2026-09-26 that pattern froze Windows outright (black screen, forced
-  # power-off, nothing in the Windows event log). Plain Qt Quick windows,
-  # QOpenGLWindow, glmark2 and gears were fine, and the same app works under
-  # X11 with EGL. Investigate with a single app at a time, never in a batch,
-  # and expect to reboot.
+  # Mesa's d3d12 driver for applications. Off, and broken on this machine:
+  # the first GPU write to any depth/stencil buffer (clear or draw, D24S8 or
+  # D32F) removes the D3D12 device, i.e. a GPU hang and TDR on Windows
+  # (LiveKernelEvent 141 in WER). Found 2026-09-27 on Intel graphics,
+  # drivers 32.0.101.8860 and .8991, WSL 2.7.x, D3D12 runtime
+  # 1.611.1; no Mesa-side change helped (branch gpu-apps-experiments has the
+  # reproducer, patches and notes; upstream: microsoft/WSL#12634). Nearly
+  # every GPU app writes depth/stencil (Qt Quick, QOpenGLWidget, browsers).
+  # Worse, the Windows host often hangs for 5-15 minutes afterwards,
+  # especially when the process exits while the TDR is being handled.
   gpuApps = false;
   # KWin with the texture-backed virtual output layer (see the header). A
   # separate package rather than an overlay on kdePackages.kwin, so nothing
@@ -235,7 +238,13 @@ in
       chmod 666 /dev/dri/card0 /dev/dri/renderD128
     '';
   };
-  users.users.${user}.extraGroups = [ "video" "render" ];
+  # When the Ubuntu distro boots, its udev re-applies its rules to every
+  # device and the vgem nodes end up 0660 root:44 / root:992 (Ubuntu's video
+  # and render gids). Having those gids too keeps access whichever distro's
+  # udev ran last.
+  users.groups.ubuntu-video.gid = 44;
+  users.groups.ubuntu-render.gid = 992;
+  users.users.${user}.extraGroups = [ "video" "render" "ubuntu-video" "ubuntu-render" ];
 
   systemd.user.services.plasma-kwin_wayland = {
     overrideStrategy = "asDropin";
@@ -389,6 +398,13 @@ in
           echo "change in modules/plasma-rdp.nix needs a distro restart: wsl -t NixOS" >&2
           exit 1
         fi
+        # Another distro's udev (same kernel, same /dev) can re-chown the vgem
+        # nodes to its own groups; KWin then silently falls back to QPainter.
+        if [ ! -r /dev/dri/card0 ] || [ ! -w /dev/dri/card0 ]; then
+          echo "plasma-rdp: /dev/dri/card0 is not accessible (another distro's udev reset it?)." >&2
+          echo "Fix with: sudo chmod 666 /dev/dri/card0 /dev/dri/renderD128" >&2
+          exit 1
+        fi
         if systemctl --user --quiet is-active plasma-workspace.target; then
           echo "plasma-rdp: a Plasma session is already running." >&2
           exit 1
@@ -431,5 +447,17 @@ in
         echo "plasma-rdp: session ended."
       '';
     })
+    # One application on the Windows GPU (Mesa d3d12, and dzn for Vulkan via
+    # the same library path), leaving the rest of the session on llvmpipe.
+    # Only for programs that never touch depth/stencil; see gpuApps first.
+    (pkgs.writeShellScriptBin "gpu-run" ''
+      if [ $# -eq 0 ]; then
+        echo "usage: gpu-run <command> [args...]" >&2
+        exit 2
+      fi
+      export GALLIUM_DRIVER=d3d12
+      export LD_LIBRARY_PATH=/run/opengl-driver/lib''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
+      exec "$@"
+    '')
   ];
 }

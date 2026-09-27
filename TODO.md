@@ -15,13 +15,24 @@
   x264 veryfast) is at ~30 fps with the GPU compositing; ffmpeg alone does
   the same conversion at 250-340 fps and x264 at ~80 fps, so there is
   headroom in kpipewire itself before hardware encode is needed.
-- **Applications on the GPU (`gpuApps`).** Deterministic device loss for Qt
-  widget windows with a GL child on Wayland, and one full Windows freeze
-  (see the note at `gpuApps`). Minimal reproducers (QQuickView, QOpenGLWindow,
-  raw EGL with Qt's exact call order, glmark2) all pass; QOpenGLWidget and
-  QQuickWidget inside a QWidget window fail. Next step if ever resumed: run
-  one variant at a time under gdb with the Mesa d3d12 debug layer, expect a
-  reboot, and keep the user informed via the status file.
+- **Applications on the GPU (`gpuApps`): blocked on Intel/Microsoft.** On
+  this machine the first GPU write to any depth/stencil buffer removes the
+  D3D12 device (Windows TDR, LiveKernelEvent 141), often followed by a
+  5-15 minute host hang. Isolated on 2026-09-27 to a ~90-line C program
+  (`experiments/gpu-apps/ds-repro.c` on branch `gpu-apps-experiments`): one
+  GLES2 context, FBO with colour + D24S8, clear depth/stencil. Attached but
+  never written is fine; clearing by ClearDepthStencilView (with or without
+  rects) or by a draw, D32F instead of D24S8, resources created resident,
+  the legacy creation path, typed formats with DENY_SHADER_RESOURCE: all
+  still lose the device. Same on Intel drivers 32.0.101.8860 and .8991 (the
+  newer one recovers from the TDR faster). Intel's guest UMD has per-app
+  workarounds for exactly this area (AilDisableHiZSelectively,
+  AilDisableDepthCompressionSelectively). Upstream: microsoft/WSL#12634.
+  To test a future WSL or driver: `DS_REPRO_HOLD=1 GALLIUM_DRIVER=d3d12
+  LD_LIBRARY_PATH=/run/opengl-driver/lib ./ds-repro`, and only kill a held
+  process once Windows has recovered. The branch also has the Mesa patches
+  (atomic state masks, submission/residency trace log, experiment
+  switches), the incremental Mesa build scripts and the notes.
 - **Screencast delivers half the compositor rate.** With a 60 fps client
   KWin runs at a clean 60 Hz (per-frame CSV) but the encoder receives ~32
   frames/s, whether krdp asks for 60 or 120 (tried: removing krdp's 0.5
