@@ -27,7 +27,6 @@
     fish
     man-db
     uv
-    tmux
     # pkgs.system is deprecated in favour of stdenv.hostPlatform.system
     inputs.claude-code.packages.${pkgs.stdenv.hostPlatform.system}.default
 
@@ -137,6 +136,12 @@
       urldecode = "python3 -c 'import sys, urllib.parse as ul; print(ul.unquote_plus(sys.stdin.read()))'";
       urlencode = "python3 -c 'import sys, urllib.parse as ul; print(ul.quote_plus(sys.stdin.read()))'";
     };
+  };
+
+  # Installs tmux too, so it isn't in home.packages.
+  programs.tmux = {
+    enable = true;
+    mouse = true;
   };
 
   programs.neovim = {
