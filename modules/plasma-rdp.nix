@@ -43,9 +43,9 @@
 #   environment skips zink and lands on llvmpipe; Wayland clients were fine.
 #
 # Applications stay on llvmpipe (gpuApps below): on this machine any GPU
-# write to a depth/stencil buffer removes the D3D12 device, see the note there.
-# KWin is unaffected because it never uses depth/stencil; an effect that did
-# would hit the same bug.
+# write to a stencil buffer removes the D3D12 device, see the note there.
+# KWin is unaffected because it never uses stencil; an effect that did would
+# hit the same bug.
 #
 # Host-only: the agent VMs have no use for a desktop.
 { config, lib, pkgs, ... }:
@@ -70,15 +70,16 @@ let
   rdpPort = 3390;
   user = config.wsl.defaultUser;
   # Mesa's d3d12 driver for applications. Off, and broken on this machine:
-  # the first GPU write to any depth/stencil buffer (clear or draw, D24S8 or
-  # D32F) removes the D3D12 device, i.e. a GPU hang and TDR on Windows
-  # (LiveKernelEvent 141 in WER). Found 2026-09-27 on Intel graphics,
-  # drivers 32.0.101.8860 and .8991, WSL 2.7.x, D3D12 runtime
-  # 1.611.1; no Mesa-side change helped (branch gpu-apps-experiments has the
-  # reproducer, patches and notes; upstream: microsoft/WSL#12634). Nearly
-  # every GPU app writes depth/stencil (Qt Quick, QOpenGLWidget, browsers).
-  # Worse, the Windows host often hangs for 5-15 minutes afterwards,
-  # especially when the process exits while the TDR is being handled.
+  # the first GPU write to a stencil buffer (clear or draw, D24S8 or D32F_S8)
+  # removes the D3D12 device, i.e. a GPU hang and TDR on Windows
+  # (LiveKernelEvent 141 in WER). Depth-only writes are fine (D16, or D24S8
+  # with only depth written). Found 2026-09-27/28 on Intel graphics,
+  # drivers 32.0.101.8860 and .8991, WSL 2.7.10/2.7.14/2.9.13, D3D12
+  # runtime 1.611.1 (branch gpu-apps-experiments has the reproducer,
+  # patches and notes; upstream: microsoft/WSL#12634). Many apps clear
+  # stencil every frame (QOpenGLWidget does). Worse, the Windows host often
+  # hangs for 5-15 minutes afterwards, especially when the process exits
+  # while the TDR is being handled.
   gpuApps = false;
   # KWin with the texture-backed virtual output layer (see the header). A
   # separate package rather than an overlay on kdePackages.kwin, so nothing
@@ -454,7 +455,7 @@ in
     })
     # One application on the Windows GPU (Mesa d3d12, and dzn for Vulkan via
     # the same library path), leaving the rest of the session on llvmpipe.
-    # Only for programs that never touch depth/stencil; see gpuApps first.
+    # Only for programs that never write stencil; see gpuApps first.
     (pkgs.writeShellScriptBin "gpu-run" ''
       if [ $# -eq 0 ]; then
         echo "usage: gpu-run <command> [args...]" >&2

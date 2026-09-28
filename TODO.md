@@ -15,24 +15,23 @@
   x264 veryfast) is at ~30 fps with the GPU compositing; ffmpeg alone does
   the same conversion at 250-340 fps and x264 at ~80 fps, so there is
   headroom in kpipewire itself before hardware encode is needed.
-- **Applications on the GPU (`gpuApps`): blocked on Intel/Microsoft.** On
-  this machine the first GPU write to any depth/stencil buffer removes the
-  D3D12 device (Windows TDR, LiveKernelEvent 141), often followed by a
-  5-15 minute host hang. Isolated on 2026-09-27 to a ~90-line C program
-  (`experiments/gpu-apps/ds-repro.c` on branch `gpu-apps-experiments`): one
-  GLES2 context, FBO with colour + D24S8, clear depth/stencil. Attached but
-  never written is fine; clearing by ClearDepthStencilView (with or without
-  rects) or by a draw, D32F instead of D24S8, resources created resident,
-  the legacy creation path, typed formats with DENY_SHADER_RESOURCE: all
-  still lose the device. Same on Intel drivers 32.0.101.8860 and .8991 (the
-  newer one recovers from the TDR faster). Intel's guest UMD has per-app
-  workarounds for exactly this area (AilDisableHiZSelectively,
-  AilDisableDepthCompressionSelectively). Upstream: microsoft/WSL#12634.
-  To test a future WSL or driver: `DS_REPRO_HOLD=1 GALLIUM_DRIVER=d3d12
-  LD_LIBRARY_PATH=/run/opengl-driver/lib ./ds-repro`, and only kill a held
-  process once Windows has recovered. The branch also has the Mesa patches
-  (atomic state masks, submission/residency trace log, experiment
-  switches), the incremental Mesa build scripts and the notes.
+- **Applications on the GPU (`gpuApps`): stencil writes remove the device.**
+  On this machine the first GPU write to a stencil buffer removes the D3D12
+  device (Windows TDR, LiveKernelEvent 141), often followed by a 5-15
+  minute host hang. Depth writes are fine (D16; D24S8 with only depth
+  written; vkcube on dzn). Reproducer `experiments/gpu-apps/ds-repro.c` on
+  branch `gpu-apps-experiments`, modes clear/noclear/dsdepth/dsstencil/
+  d24/depth. Same on Intel drivers .8860 and .8991, WSL 2.7.10, 2.7.14 and
+  2.9.13. Upstream: microsoft/WSL#12634. Next (2026-09-28):
+  1. `ds-repro d24` (DEPTH_COMPONENT24, backed by D24S8 in Mesa d3d12).
+  2. Mesa workaround in the dev tree: skip stencil clears while nothing
+     has written stencil since the last clear (most apps clear stencil
+     every frame without using it); retest `clear`, then the Qt
+     QOpenGLWidget test and the trace replay.
+  3. Real apps with `gpu-run` (Qt Quick, a browser) to see how many never
+     write stencil.
+  Always run with hold (`DS_REPRO_HOLD=1`, or `hold-on-exit.so` preloaded)
+  and only let a failed process exit after Windows has recovered.
 - **Screencast delivers half the compositor rate.** With a 60 fps client
   KWin runs at a clean 60 Hz (per-frame CSV) but the encoder receives ~32
   frames/s, whether krdp asks for 60 or 120 (tried: removing krdp's 0.5
