@@ -15,23 +15,37 @@
   x264 veryfast) is at ~30 fps with the GPU compositing; ffmpeg alone does
   the same conversion at 250-340 fps and x264 at ~80 fps, so there is
   headroom in kpipewire itself before hardware encode is needed.
-- **Applications on the GPU (`gpuApps`): stencil writes remove the device.**
-  On this machine the first GPU write to a stencil buffer removes the D3D12
-  device (Windows TDR, LiveKernelEvent 141), often followed by a 5-15
-  minute host hang. Depth writes are fine (D16; D24S8 with only depth
-  written; vkcube on dzn). Reproducer `experiments/gpu-apps/ds-repro.c` on
-  branch `gpu-apps-experiments`, modes clear/noclear/dsdepth/dsstencil/
-  d24/depth. Same on Intel drivers .8860 and .8991, WSL 2.7.10, 2.7.14 and
-  2.9.13. Upstream: microsoft/WSL#12634. Next (2026-09-28):
-  1. `ds-repro d24` (DEPTH_COMPONENT24, backed by D24S8 in Mesa d3d12).
-  2. Mesa workaround in the dev tree: skip stencil clears while nothing
-     has written stencil since the last clear (most apps clear stencil
-     every frame without using it); retest `clear`, then the Qt
-     QOpenGLWidget test and the trace replay.
-  3. Real apps with `gpu-run` (Qt Quick, a browser) to see how many never
-     write stencil.
-  Always run with hold (`DS_REPRO_HOLD=1`, or `hold-on-exit.so` preloaded)
-  and only let a failed process exit after Windows has recovered.
+- **Applications on the GPU (`gpuApps`).** Status 2026-10-03 (details, patches
+  and logs on branch `gpu-apps-experiments`, `experiments/gpu-apps/`):
+  stencil writes remove the device (Intel bug, also on driver .9033); skipping
+  redundant stencil clears in Mesa fixes most apps; Mesa must be built
+  without LLVM (Intel's guest shader compiler bundles LLVM 14, Firefox
+  crashed in Mesa's LLVM 21); threaded contexts corrupt rendering and
+  remove the device with several GL contexts per process (also unmodified
+  Mesa), `GALLIUM_THREAD=0` avoids it (2-3x llvmpipe). Next:
+  1. Package it: Nix Mesa without LLVM, with the atomic state-mask fix and
+     `D3D12_STENCIL_CLEAR_ELIDE`; `gpu-run` uses it with
+     `GALLIUM_THREAD=0` (guard in block mode optional); Firefox profile
+     `gfx.webrender.all = true`. Then decide on `gpuApps` for the session.
+  2. KWin itself runs the system Mesa, which has LLVM: the same igc/LLVM
+     clash could crash it with some shader. Consider the LLVM-free Mesa for
+     KWin too (it loses the llvmpipe fallback).
+  3. Optional: hunt the second threaded race (texture/upload side) so
+     threaded mode (2x faster) becomes usable.
+  4. Chromium: check GPU rasterization in `--block` mode visually; its GPU
+     process crashes on Wayland in its own Vulkan code
+     (ExternalVkImageBackingFactory), X11 works.
+  5. Google Maps shows no 3D/tilt/rotation on this GPU; compare with
+     Firefox on Windows to see whether it's Maps' GPU detection.
+  6. Later ideas (notes on the branch): patch Intel's guest UMD to force its
+     HiZ/depth-compression AIL workarounds (`intel-umd-ail-notes.txt`), or
+     API remoting through a VMM (`vmm-proxy-rendering.md`).
+- **Upstream reports (drafts in `~/gpu-apps-tests/`, copies on the branch).**
+  microsoft/WSL#12634 comment (`wsl-12634-comment.md`, stencil finding, driver
+  .9033 included); Mesa issue (`mesa-issue-draft.md`) with
+  `d3d12-atomic-state-mask.patch` (needs a portable atomic); optional Mesa MR
+  for the stencil-clear skip; microsoft/wslg issue (`wslg-weston-crash-draft.md`,
+  logs in `wslg-crash/`).
 - **Screencast delivers half the compositor rate.** With a 60 fps client
   KWin runs at a clean 60 Hz (per-frame CSV) but the encoder receives ~32
   frames/s, whether krdp asks for 60 or 120 (tried: removing krdp's 0.5
@@ -51,3 +65,11 @@
   (patches/kwin-virtual-texture-layer.patch). To Mesa: the device-select
   Vulkan layer segfaults in its Wayland default-device lookup on a
   compositor without dmabuf support (hit through zink when GLX falls back).
+- **Small things noticed along the way.** `at-spi2-registryd` processes pile up,
+  one per Plasma session; `sudo nixos-rebuild` on a dirty tree can leave
+  root-owned objects in `.git/objects` (blocks commits; `sudo chown -R
+  nixos:users .git/objects/<dir>`); other distros' udev may use gids other
+  than Ubuntu's 44/992; WSL 2.9 pre-release kernels
+  have no DRM and `systemd-binfmt` fails there; the vendor's support tool failed to
+  start/update on Windows after the GPU crashes (reboot the PC if Windows
+  acts up after a freeze).
