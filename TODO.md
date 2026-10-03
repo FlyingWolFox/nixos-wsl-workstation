@@ -26,9 +26,10 @@
   1. ~~Package it~~ done 2026-10-03: `pkgs/mesa-d3d12.nix` (no LLVM, d3d12 +
      dzn, patches in `modules/patches/mesa-d3d12-*.patch`), `gpu-run` uses it
      with `GALLIUM_THREAD=0`, clear elide and the guard in block mode. Left:
-     Firefox profile `gfx.webrender.all = true`; check a Qt Quick app and
-     Firefox through the packaged build (only stencil-free programs were run
-     after packaging); then decide on `gpuApps` for the session. The test
+     Firefox profile `gfx.webrender.all = true` and a Firefox run through the
+     packaged build (ds-repro in all guard modes and Qt Quick checked
+     2026-10-03: guard aborts/blocks, 340/340 stencil clears elided at 60
+     fps, no device loss); then decide on `gpuApps` for the session. The test
      switches build as `nix build .#mesa-d3d12-experiments`
      (`GPU_RUN_MESA=<path> gpu-run ...`).
   2. KWin itself runs the system Mesa, which has LLVM: the same igc/LLVM
