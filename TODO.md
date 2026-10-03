@@ -54,6 +54,18 @@
   `KWIN_LOG_PERFORMANCE_DATA=1` plus the kpipewire frame statistics are the
   tools. Related: KWin still paints the scene twice per frame (output plus
   screencast); cheap on the GPU (2-5 ms).
+- **RDP is now the bottleneck (2026-10-03 comparison).** A live Kubuntu in a
+  Hyper-V VM (llvmpipe, VMConnect basic session: the Windows host
+  captures the synthetic framebuffer and encodes, transport over the VM bus)
+  feels smoother; PresentMon on the client: YouTube 37-40 fps there, against
+  our ~29-32 fps encoded (KWin 60 Hz, screencast ~32 fps, CPU x264). Same
+  llvmpipe speed (aquarium 30k fish 2-3 fps). Measure both with PresentMon on
+  the client process (`mstsc.exe`, or `msrdc.exe` under `vmconnect.exe`).
+  Leads: the encoder pipeline (screencast half rate, colour conversion, x264,
+  VA-API below), and the transport: WSLg starts its client as
+  `msrdc.exe /wslg /silent /v:<VM-ID> /hvsocketserviceid:<GUID>` (seen in
+  /mnt/wslg/stderr.log), i.e. msrdc can reach a service inside the WSL VM over
+  a Hyper-V socket; if krdp/FreeRDP could listen on AF_VSOCK, no TCP relay.
 - **Direct connection instead of the localhost relay.** mstsc cannot reach
   the WSL address (Ubuntu's firewalld drops it, see the README section on
   the shared network namespace). Measurements say the relay is not the
