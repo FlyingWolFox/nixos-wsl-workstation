@@ -23,10 +23,14 @@
   crashed in Mesa's LLVM 21); threaded contexts corrupt rendering and
   remove the device with several GL contexts per process (also unmodified
   Mesa), `GALLIUM_THREAD=0` avoids it (2-3x llvmpipe). Next:
-  1. Package it: Nix Mesa without LLVM, with the atomic state-mask fix and
-     `D3D12_STENCIL_CLEAR_ELIDE`; `gpu-run` uses it with
-     `GALLIUM_THREAD=0` (guard in block mode optional); Firefox profile
-     `gfx.webrender.all = true`. Then decide on `gpuApps` for the session.
+  1. ~~Package it~~ done 2026-10-03: `pkgs/mesa-d3d12.nix` (no LLVM, d3d12 +
+     dzn, patches in `modules/patches/mesa-d3d12-*.patch`), `gpu-run` uses it
+     with `GALLIUM_THREAD=0`, clear elide and the guard in block mode. Left:
+     Firefox profile `gfx.webrender.all = true`; check a Qt Quick app and
+     Firefox through the packaged build (only stencil-free programs were run
+     after packaging); then decide on `gpuApps` for the session. The test
+     switches build as `nix build .#mesa-d3d12-experiments`
+     (`GPU_RUN_MESA=<path> gpu-run ...`).
   2. KWin itself runs the system Mesa, which has LLVM: the same igc/LLVM
      clash could crash it with some shader. Consider the LLVM-free Mesa for
      KWin too (it loses the llvmpipe fallback).

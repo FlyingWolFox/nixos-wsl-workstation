@@ -1,0 +1,185 @@
+Mesa d3d12: D3D12_TRACE_LOG=<file> logs every submission, residency decision,
+EnqueueMakeResident, Evict and queue Wait, flushed per line (and the stencil
+workaround's decisions). A fence of 18446744073709551615 means the device is
+gone. Keep the file on the Linux disk: writes to /mnt/c block while Windows
+handles a TDR. Does nothing unless set.
+
+diff -ruN a/src/gallium/drivers/d3d12/d3d12_batch.cpp b/src/gallium/drivers/d3d12/d3d12_batch.cpp
+--- a/src/gallium/drivers/d3d12/d3d12_batch.cpp
++++ b/src/gallium/drivers/d3d12/d3d12_batch.cpp
+@@ -26,6 +26,7 @@
+ #include "d3d12_fence.h"
+ #include "d3d12_query.h"
+ #include "d3d12_residency.h"
++#include "d3d12_tracelog.h"
+ #include "d3d12_resource.h"
+ #include "d3d12_resource_state.h"
+ #include "d3d12_screen.h"
+@@ -319,6 +320,8 @@
+    screen->cmdqueue->ExecuteCommandLists(count_to_execute, to_execute);
+ 
+    batch->fence = d3d12_create_fence(screen, true);
++   d3d12_tlog("submit ctx=%u lists=%u fence=%llu bos=%u", (unsigned)ctx->id, count_to_execute,
++              (unsigned long long)screen->fence_value, (unsigned)util_dynarray_num_elements(&batch->local_bos, d3d12_bo *));
+ 
+ #ifdef HAVE_GALLIUM_D3D12_GRAPHICS
+    /* batch->queries is NULL when no grfx supported */
+diff -ruN a/src/gallium/drivers/d3d12/d3d12_fence.cpp b/src/gallium/drivers/d3d12/d3d12_fence.cpp
+--- a/src/gallium/drivers/d3d12/d3d12_fence.cpp
++++ b/src/gallium/drivers/d3d12/d3d12_fence.cpp
+@@ -22,6 +22,7 @@
+  */
+ 
+ #include "d3d12_fence.h"
++#include "d3d12_tracelog.h"
+ 
+ #include "d3d12_context.h"
+ #include "d3d12_screen.h"
+@@ -180,6 +181,7 @@
+ {
+    if (fence->type == PIPE_FD_TYPE_NATIVE_SYNC)
+       value = fence->value;
++   d3d12_tlog("queue-wait external fence value=%llu", (unsigned long long)value);
+    queue->Wait(fence->cmdqueue_fence, value);
+ }
+ 
+diff -ruN a/src/gallium/drivers/d3d12/d3d12_residency.cpp b/src/gallium/drivers/d3d12/d3d12_residency.cpp
+--- a/src/gallium/drivers/d3d12/d3d12_residency.cpp
++++ b/src/gallium/drivers/d3d12/d3d12_residency.cpp
+@@ -24,6 +24,7 @@
+ #include "d3d12_batch.h"
+ #include "d3d12_bufmgr.h"
+ #include "d3d12_residency.h"
++#include "d3d12_tracelog.h"
+ #include "d3d12_resource.h"
+ #include "d3d12_screen.h"
+ #include "util/os_time.h"
+@@ -63,13 +64,13 @@
+       list_del(&bo->residency_list_entry);
+ 
+       if (num_pending_evictions == residency_batch_size) {
+-         screen->dev->Evict(num_pending_evictions, to_evict);
++         { d3d12_tlog("evict n=%u", num_pending_evictions); screen->dev->Evict(num_pending_evictions, to_evict); }
+          num_pending_evictions = 0;
+       }
+    }
+ 
+    if (num_pending_evictions)
+-      screen->dev->Evict(num_pending_evictions, to_evict);
++      { d3d12_tlog("evict n=%u", num_pending_evictions); screen->dev->Evict(num_pending_evictions, to_evict); }
+ }
+ 
+ static void
+@@ -98,13 +99,13 @@
+       current_usage -= bo->estimated_size;
+ 
+       if (num_pending_evictions == residency_batch_size) {
+-         screen->dev->Evict(num_pending_evictions, to_evict);
++         { d3d12_tlog("evict n=%u", num_pending_evictions); screen->dev->Evict(num_pending_evictions, to_evict); }
+          num_pending_evictions = 0;
+       }
+    }
+ 
+    if (num_pending_evictions)
+-      screen->dev->Evict(num_pending_evictions, to_evict);
++      { d3d12_tlog("evict n=%u", num_pending_evictions); screen->dev->Evict(num_pending_evictions, to_evict); }
+ }
+ 
+ static constexpr int64_t eviction_grace_period_seconds_min = 1;
+@@ -170,6 +171,9 @@
+    uint64_t pending_fence_value = screen->fence_value + 1;
+    int64_t current_time = os_time_get();
+    int64_t grace_period = get_eviction_grace_period(&mem_info);
++   d3d12_tlog("residency usage=%llu budget=%llu completed=%llu pending=%llu grace=%lld",
++              (unsigned long long)mem_info.usage, (unsigned long long)mem_info.budget,
++              (unsigned long long)completed_fence_value, (unsigned long long)pending_fence_value, (long long)grace_period);
+ 
+    /* Gather base bos for the batch */
+    uint64_t size_to_make_resident = 0;
+@@ -222,6 +226,8 @@
+          }
+ 
+          if (batch_count) {
++            d3d12_tlog("enqueue-make-resident n=%u bytes=%llu fence=%llu", batch_count,
++                       (unsigned long long)batch_memory_size, (unsigned long long)(screen->residency_fence_value + 1));
+             hr = screen->dev->EnqueueMakeResident(D3D12_RESIDENCY_FLAG_NONE, batch_count, to_make_resident,
+                screen->residency_fence, screen->residency_fence_value + 1);
+             if (SUCCEEDED(hr))
+@@ -258,7 +264,11 @@
+ 
+    /* The GPU needs to wait for these resources to be made resident */
+    if (residency_fence_value_snapshot != screen->residency_fence_value)
++   {
++      d3d12_tlog("queue-wait residency fence value=%llu completed=%llu", (unsigned long long)screen->residency_fence_value,
++                 (unsigned long long)screen->residency_fence->GetCompletedValue());
+       screen->cmdqueue->Wait(screen->residency_fence, screen->residency_fence_value);
++   }
+ }
+ 
+ static void
+@@ -288,14 +298,14 @@
+          list_del(&bo->residency_list_entry);
+ 
+          if (num_pending_evictions == residency_batch_size) {
+-            screen->dev->Evict(num_pending_evictions, to_evict);
++            { d3d12_tlog("evict n=%u", num_pending_evictions); screen->dev->Evict(num_pending_evictions, to_evict); }
+             num_pending_evictions = 0;
+          }
+       }
+    }
+ 
+    if (num_pending_evictions)
+-      screen->dev->Evict(num_pending_evictions, to_evict);
++      { d3d12_tlog("evict n=%u", num_pending_evictions); screen->dev->Evict(num_pending_evictions, to_evict); }
+ }
+ 
+ static void APIENTRY d3d12_residency_periodic_trim_callback(const D3D12_TRIM_NOTIFICATION *pData)
+diff -ruN a/src/gallium/drivers/d3d12/d3d12_tracelog.h b/src/gallium/drivers/d3d12/d3d12_tracelog.h
+--- a/src/gallium/drivers/d3d12/d3d12_tracelog.h
++++ b/src/gallium/drivers/d3d12/d3d12_tracelog.h
+@@ -0,0 +1,45 @@
++/* Debug-only submission/residency trace: set D3D12_TRACE_LOG=<path>. Each
++ * line is written and flushed immediately so it survives a VM teardown. */
++#ifndef D3D12_TRACELOG_H
++#define D3D12_TRACELOG_H
++
++#include <stdarg.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <time.h>
++#include <unistd.h>
++
++static inline FILE *
++d3d12_tlog_file(void)
++{
++   static FILE *f;
++   static int init;
++   if (!init) {
++      init = 1;
++      const char *path = getenv("D3D12_TRACE_LOG");
++      if (path)
++         f = fopen(path, "a");
++   }
++   return f;
++}
++
++static inline void
++d3d12_tlog(const char *fmt, ...)
++{
++   FILE *f = d3d12_tlog_file();
++   if (!f)
++      return;
++   struct timespec ts;
++   clock_gettime(CLOCK_MONOTONIC, &ts);
++   flockfile(f);
++   fprintf(f, "%ld.%06ld %d ", (long)ts.tv_sec, ts.tv_nsec / 1000, (int)getpid());
++   va_list ap;
++   va_start(ap, fmt);
++   vfprintf(f, fmt, ap);
++   va_end(ap);
++   fputc('\n', f);
++   fflush(f);
++   funlockfile(f);
++}
++
++#endif

@@ -1,0 +1,188 @@
+Mesa d3d12: experiment switches from the stencil/device-removal hunt
+(2026-09-26..10-03). None of them fixed it on Intel driver .8860/.8991/.9033.
+Kept as a test bench for new drivers (or Intel UMD HiZ work); build with
+`nix build .#mesa-d3d12-experiments`. Each is off unless set:
+
+  D3D12_NO_Z24=1              hide 24-bit depth formats; GL_DEPTH24_STENCIL8
+                              falls back to Z32F_S8X24 (st_format.c hunk)
+  D3D12_DSV_CLEAR_DRAW=1      clear depth/stencil with a u_blitter draw
+  D3D12_DSV_CLEAR_FULL=1      whole-surface DSV clears with NumRects = 0
+  D3D12_DS_TYPED=1            typed DSV format + DENY_SHADER_RESOURCE
+  D3D12_NO_RELAXED_CAST=1     legacy CreateCommittedResource path
+  D3D12_NO_CREATE_NOT_RESIDENT=1  create resources resident
+  D3D12_TC_NO_REPLACE=1       u_threaded_context never swaps a busy buffer's
+                              storage (removes part of the threaded-context
+                              corruption; GALLIUM_THREAD=0 avoids all of it)
+
+Applies after mesa-d3d12-stencil-workaround.patch.
+
+diff -ruN a/src/gallium/auxiliary/util/u_threaded_context.c b/src/gallium/auxiliary/util/u_threaded_context.c
+--- a/src/gallium/auxiliary/util/u_threaded_context.c
++++ b/src/gallium/auxiliary/util/u_threaded_context.c
+@@ -2560,6 +2560,12 @@
+ tc_invalidate_buffer(struct threaded_context *tc,
+                      struct threaded_resource *tbuf)
+ {
++   /* Experiment (d3d12 on WSL): D3D12_TC_NO_REPLACE=1 never swaps a busy
++    * buffer's storage; callers fall back to the synchronized path. */
++   static int no_replace = -1;
++   if (no_replace < 0)
++      no_replace = getenv("D3D12_TC_NO_REPLACE") != NULL;
++
+    if (!tc_is_buffer_busy(tc, tbuf, PIPE_MAP_READ_WRITE)) {
+       /* It's idle, so invalidation would be a no-op, but we can still clear
+        * the valid range because we are technically doing invalidation, but
+@@ -2576,7 +2582,7 @@
+    struct pipe_resource *new_buf;
+ 
+    /* Shared, pinned, and sparse buffers can't be reallocated. */
+-   if (tbuf->is_shared ||
++   if (no_replace || tbuf->is_shared ||
+        tbuf->is_user_ptr ||
+        tbuf->b.flags & (PIPE_RESOURCE_FLAG_SPARSE | PIPE_RESOURCE_FLAG_UNMAPPABLE))
+       return false;
+diff -ruN a/src/gallium/drivers/d3d12/d3d12_context_graphics.cpp b/src/gallium/drivers/d3d12/d3d12_context_graphics.cpp
+--- a/src/gallium/drivers/d3d12/d3d12_context_graphics.cpp
++++ b/src/gallium/drivers/d3d12/d3d12_context_graphics.cpp
+@@ -2086,6 +2086,41 @@
+       }
+    }
+ 
++   /* Experiment: D3D12_DSV_CLEAR_DRAW=1 clears depth/stencil with a draw
++    * (u_blitter) instead of ClearDepthStencilView, which removes the device
++    * on Intel graphics under WSL (driver 32.0.101.8860). */
++   if (getenv("D3D12_DSV_CLEAR_DRAW")) {
++      util_blitter_save_blend(ctx->blitter, ctx->gfx_pipeline_state.blend);
++      util_blitter_save_depth_stencil_alpha(ctx->blitter, ctx->gfx_pipeline_state.zsa);
++      util_blitter_save_vertex_elements(ctx->blitter, ctx->gfx_pipeline_state.ves);
++      util_blitter_save_stencil_ref(ctx->blitter, &ctx->stencil_ref);
++      util_blitter_save_rasterizer(ctx->blitter, ctx->gfx_pipeline_state.rast);
++      util_blitter_save_fragment_shader(ctx->blitter, ctx->gfx_stages[MESA_SHADER_FRAGMENT]);
++      util_blitter_save_vertex_shader(ctx->blitter, ctx->gfx_stages[MESA_SHADER_VERTEX]);
++      util_blitter_save_geometry_shader(ctx->blitter, ctx->gfx_stages[MESA_SHADER_GEOMETRY]);
++      util_blitter_save_tessctrl_shader(ctx->blitter, ctx->gfx_stages[MESA_SHADER_TESS_CTRL]);
++      util_blitter_save_tesseval_shader(ctx->blitter, ctx->gfx_stages[MESA_SHADER_TESS_EVAL]);
++
++      util_blitter_save_framebuffer(ctx->blitter, &ctx->fb);
++      util_blitter_save_viewport(ctx->blitter, ctx->viewport_states);
++      util_blitter_save_scissor(ctx->blitter, ctx->scissor_states);
++      util_blitter_save_fragment_sampler_states(ctx->blitter,
++                                                ctx->num_samplers[MESA_SHADER_FRAGMENT],
++                                                (void **)ctx->samplers[MESA_SHADER_FRAGMENT]);
++      util_blitter_save_fragment_sampler_views(ctx->blitter,
++                                               ctx->num_sampler_views[MESA_SHADER_FRAGMENT],
++                                               ctx->sampler_views[MESA_SHADER_FRAGMENT]);
++      util_blitter_save_fragment_constant_buffer_slot(ctx->blitter, ctx->cbufs[MESA_SHADER_FRAGMENT]);
++      util_blitter_save_vertex_buffers(ctx->blitter, ctx->vbs, ctx->num_vbs);
++      util_blitter_save_sample_mask(ctx->blitter, ctx->gfx_pipeline_state.sample_mask, 0);
++      util_blitter_save_so_targets(ctx->blitter, ctx->gfx_pipeline_state.num_so_targets, ctx->so_targets,
++                                   MESA_PRIM_UNKNOWN);
++
++      util_blitter_clear_depth_stencil(ctx->blitter, psurf, clear_flags, depth, stencil,
++                                       dstx, dsty, width, height);
++      return;
++   }
++
+    struct d3d12_surface *surf = d3d12_create_surface(d3d12_screen(pctx->screen), psurf);
+ 
+    if (!render_condition_enabled && ctx->current_predication)
+@@ -2106,8 +2141,17 @@
+    D3D12_RECT rect = { (int)dstx, (int)dsty,
+                        (int)dstx + (int)width,
+                        (int)dsty + (int)height };
+-   ctx->cmdlist->ClearDepthStencilView(surf->desc_handle.cpu_handle, flags,
+-                                       static_cast<float>(depth), static_cast<UINT8>(stencil), 1, &rect);
++   /* Experiment: D3D12_DSV_CLEAR_FULL=1 passes no rects for whole-surface
++    * clears (NumRects = 0 means "entire view"). */
++   unsigned surf_w, surf_h;
++   pipe_surface_size(psurf, &surf_w, &surf_h);
++   bool full = dstx == 0 && dsty == 0 && width >= surf_w && height >= surf_h;
++   if (full && getenv("D3D12_DSV_CLEAR_FULL"))
++      ctx->cmdlist->ClearDepthStencilView(surf->desc_handle.cpu_handle, flags,
++                                          static_cast<float>(depth), static_cast<UINT8>(stencil), 0, NULL);
++   else
++      ctx->cmdlist->ClearDepthStencilView(surf->desc_handle.cpu_handle, flags,
++                                          static_cast<float>(depth), static_cast<UINT8>(stencil), 1, &rect);
+    ctx->has_commands = true;
+ 
+    d3d12_batch_reference_surface_texture(d3d12_current_batch(ctx), surf);
+diff -ruN a/src/gallium/drivers/d3d12/d3d12_resource.cpp b/src/gallium/drivers/d3d12/d3d12_resource.cpp
+--- a/src/gallium/drivers/d3d12/d3d12_resource.cpp
++++ b/src/gallium/drivers/d3d12/d3d12_resource.cpp
+@@ -304,6 +304,17 @@
+       }
+    }
+ 
++   /* Experiment: D3D12_DS_TYPED=1 creates depth/stencil resources the
++    * conventional way: typed DSV format, no shader access (breaks sampling
++    * depth, e.g. u_blitter depth blits). */
++   if ((templ->bind & PIPE_BIND_DEPTH_STENCIL) && getenv("D3D12_DS_TYPED")) {
++      desc.Format = d3d12_get_resource_rt_format(templ->format);
++      desc.Flags |= D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE;
++      desc.Flags &= ~D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
++      format_cast_list = NULL;
++      num_castable_formats = 0;
++   }
++
+    if (templ->bind & (PIPE_BIND_SCANOUT | PIPE_BIND_LINEAR))
+       desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+ 
+diff -ruN a/src/gallium/drivers/d3d12/d3d12_screen.cpp b/src/gallium/drivers/d3d12/d3d12_screen.cpp
+--- a/src/gallium/drivers/d3d12/d3d12_screen.cpp
++++ b/src/gallium/drivers/d3d12/d3d12_screen.cpp
+@@ -469,6 +469,17 @@
+          return false;
+    }
+ 
++   /* Experiment: D3D12_NO_Z24=1 hides the 24-bit depth formats, so st/mesa
++    * falls back to Z32_FLOAT_S8X24 for GL_DEPTH24_STENCIL8. */
++   if (getenv("D3D12_NO_Z24") &&
++       (format == PIPE_FORMAT_Z24_UNORM_S8_UINT ||
++        format == PIPE_FORMAT_Z24X8_UNORM ||
++        format == PIPE_FORMAT_X24S8_UINT ||
++        format == PIPE_FORMAT_S8_UINT_Z24_UNORM ||
++        format == PIPE_FORMAT_X8Z24_UNORM ||
++        format == PIPE_FORMAT_S8X24_UINT))
++      return false;
++
+    /* Don't advertise alpha/luminance_alpha formats because they can't be used
+     * for render targets (except A8_UNORM) and can't be emulated by R/RG formats.
+     * Let the state tracker choose an RGBA format instead. For YUV formats, we
+@@ -1593,6 +1604,13 @@
+       return false;
+    }
+    screen->dev->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS12, &screen->opts12, sizeof(screen->opts12));
++   /* Experiment: D3D12_NO_RELAXED_CAST=1 takes the legacy resource creation
++    * path (CreateCommittedResource with states, typeless formats) instead of
++    * CreateCommittedResource3 with barrier layouts and cast lists. */
++   if (getenv("D3D12_NO_RELAXED_CAST")) {
++      screen->opts12.RelaxedFormatCastingSupported = false;
++      screen->opts12.EnhancedBarriersSupported = false;
++   }
+    screen->dev->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS14, &screen->opts14, sizeof(screen->opts14));
+ #ifndef _GAMING_XBOX
+    screen->dev->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS19, &screen->opts19, sizeof(screen->opts19));
+@@ -1760,7 +1778,9 @@
+       ID3D12Device8 *dev8;
+       if (SUCCEEDED(screen->dev->QueryInterface(&dev8))) {
+          dev8->Release();
+-         screen->support_create_not_resident = true;
++         /* Experiment: D3D12_NO_CREATE_NOT_RESIDENT=1 creates resources resident,
++          * so new resources never go through EnqueueMakeResident + queue Wait. */
++         screen->support_create_not_resident = !getenv("D3D12_NO_CREATE_NOT_RESIDENT");
+       }
+       screen->dev->QueryInterface(&screen->dev10);
+ #endif
+diff -ruN a/src/mesa/state_tracker/st_format.c b/src/mesa/state_tracker/st_format.c
+--- a/src/mesa/state_tracker/st_format.c
++++ b/src/mesa/state_tracker/st_format.c
+@@ -442,7 +442,8 @@
+    /* Depth / Stencil formats */
+    {
+       { GL_DEPTH_STENCIL_EXT, GL_DEPTH24_STENCIL8_EXT, 0 },
+-      { PIPE_FORMAT_Z24_UNORM_S8_UINT, PIPE_FORMAT_S8_UINT_Z24_UNORM, 0 }
++      { PIPE_FORMAT_Z24_UNORM_S8_UINT, PIPE_FORMAT_S8_UINT_Z24_UNORM,
++        PIPE_FORMAT_Z32_FLOAT_S8X24_UINT, 0 }
+    },
+    {
+       { GL_DEPTH32F_STENCIL8, 0 },

@@ -81,6 +81,10 @@ let
   # hangs for 5-15 minutes afterwards, especially when the process exits
   # while the TDR is being handled.
   gpuApps = false;
+  # Mesa for gpu-run: d3d12 + dzn without LLVM, with the stencil workaround
+  # (pkgs/mesa-d3d12.nix). Not used by KWin, which keeps the system Mesa and
+  # with it the llvmpipe fallback.
+  mesaGpu = pkgs.callPackage ../pkgs/mesa-d3d12.nix { };
   # KWin with the texture-backed virtual output layer (see the header). A
   # separate package rather than an overlay on kdePackages.kwin, so nothing
   # else in Plasma is rebuilt; only kwin_wayland runs from it.
@@ -453,16 +457,38 @@ in
         echo "plasma-rdp: session ended."
       '';
     })
-    # One application on the Windows GPU (Mesa d3d12, and dzn for Vulkan via
-    # the same library path), leaving the rest of the session on llvmpipe.
-    # Only for programs that never write stencil; see gpuApps first.
+    # One application on the Windows GPU (mesaGpu: d3d12 for GL, dzn for
+    # Vulkan), leaving the rest of the session on llvmpipe. Redundant stencil
+    # clears are skipped, which is enough for Qt Quick, QOpenGLWidget and
+    # Firefox's WebRender; every remaining stencil write is stopped before it
+    # reaches the GPU (see gpuApps for what one does): dropped by default
+    # (stencil-based rendering such as WebGL maps comes out wrong), --abort
+    # exits the program instead. GALLIUM_THREAD=0: threaded contexts corrupt
+    # textures and remove the device with several GL contexts per process.
+    # Vulkan (dzn) has no workaround: only for programs that never write
+    # stencil. GPU_RUN_MESA=<mesa> swaps in another build, e.g.
+    # `nix build .#mesa-d3d12-experiments`. D3D12_TRACE_LOG=<file> logs
+    # every submission and stencil decision.
     (pkgs.writeShellScriptBin "gpu-run" ''
+      guard=block
+      case "$1" in
+        --block) shift ;;
+        --abort) guard=abort; shift ;;
+      esac
       if [ $# -eq 0 ]; then
-        echo "usage: gpu-run <command> [args...]" >&2
+        echo "usage: gpu-run [--block|--abort] <command> [args...]" >&2
         exit 2
       fi
-      export GALLIUM_DRIVER=d3d12
-      export LD_LIBRARY_PATH=/run/opengl-driver/lib''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
+      mesa=''${GPU_RUN_MESA:-${mesaGpu}}
+      export GALLIUM_DRIVER=d3d12 GALLIUM_THREAD=0
+      export D3D12_STENCIL_CLEAR_ELIDE=1 D3D12_STENCIL_GUARD=$guard
+      export __EGL_VENDOR_LIBRARY_FILENAMES=$mesa/share/glvnd/egl_vendor.d/50_mesa.json
+      export GBM_BACKENDS_PATH=$mesa/lib/gbm
+      export VK_DRIVER_FILES=$mesa/share/vulkan/icd.d/dzn_icd.x86_64.json
+      # This Mesa first: libEGL_mesa/libGLX_mesa resolve libgallium through
+      # LD_LIBRARY_PATH before their own runpath, and /run/opengl-driver/lib
+      # (needed for libd3d12.so/libdxcore.so) has the system one.
+      export LD_LIBRARY_PATH=$mesa/lib:/run/opengl-driver/lib:${pkgs.libglvnd}/lib''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
       exec "$@"
     '')
   ];

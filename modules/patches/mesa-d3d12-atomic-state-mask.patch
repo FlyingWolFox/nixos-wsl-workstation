@@ -1,0 +1,57 @@
+Mesa d3d12: the per-bo state masks (local_context_state_mask,
+local_needs_resolve_state) are shared by all contexts but updated with plain
+|=/&= from threaded contexts' driver threads; make the updates atomic. A real
+race, not the stencil bug. Upstream candidate (needs a portable atomic instead
+of the GCC builtins).
+
+diff -ru a/src/gallium/drivers/d3d12/d3d12_bufmgr.h b/src/gallium/drivers/d3d12/d3d12_bufmgr.h
+--- a/src/gallium/drivers/d3d12/d3d12_bufmgr.h
++++ b/src/gallium/drivers/d3d12/d3d12_bufmgr.h
+@@ -70,7 +70,7 @@
+    uint64_t last_used_fence;
+    uint64_t last_used_periodic_notification_index;
+    enum d3d12_residency_status residency_status;
+-   uint16_t local_needs_resolve_state;
++   uint32_t local_needs_resolve_state;
+ 
+    unsigned local_context_state_mask;
+    uint8_t local_reference_mask[16];
+diff -ru a/src/gallium/drivers/d3d12/d3d12_resource_state.cpp b/src/gallium/drivers/d3d12/d3d12_resource_state.cpp
+--- a/src/gallium/drivers/d3d12/d3d12_resource_state.cpp
++++ b/src/gallium/drivers/d3d12/d3d12_resource_state.cpp
+@@ -265,7 +265,7 @@
+       unsigned context_bit = 1 << ctx->id;
+       if ((bo->local_context_state_mask & context_bit) == 0) {
+          init_state_table_entry(&bo->local_context_states[ctx->id], bo);
+-         bo->local_context_state_mask |= context_bit;
++         __atomic_fetch_or(&bo->local_context_state_mask, context_bit, __ATOMIC_SEQ_CST);
+       }
+       return &bo->local_context_states[ctx->id];
+    }
+@@ -510,7 +510,7 @@
+       if (ctx->id != D3D12_CONTEXT_NO_ID) {
+          if ((res->bo->local_needs_resolve_state & (1 << ctx->id)) == 0) {
+             util_dynarray_append(&ctx->local_pending_barriers_bos, res->bo);
+-            res->bo->local_needs_resolve_state |= (1 << ctx->id);
++            __atomic_fetch_or(&res->bo->local_needs_resolve_state, 1u << ctx->id, __ATOMIC_SEQ_CST);
+          }
+       }
+       else 
+@@ -572,7 +572,7 @@
+       if (ctx->id != D3D12_CONTEXT_NO_ID) {
+          if ((res->bo->local_needs_resolve_state & (1 << ctx->id)) == 0) {
+             util_dynarray_append(&ctx->local_pending_barriers_bos, res->bo);
+-            res->bo->local_needs_resolve_state |= (1 << ctx->id);
++            __atomic_fetch_or(&res->bo->local_needs_resolve_state, 1u << ctx->id, __ATOMIC_SEQ_CST);
+          }
+       }
+       else
+@@ -615,7 +615,7 @@
+    
+    util_dynarray_foreach(&ctx->local_pending_barriers_bos, struct d3d12_bo*, bo) {
+       apply_resource_state(ctx, is_implicit_dispatch, *bo);
+-      (*bo)->local_needs_resolve_state &= ~(1 << ctx->id);
++      __atomic_fetch_and(&(*bo)->local_needs_resolve_state, ~(1u << ctx->id), __ATOMIC_SEQ_CST);
+    }
+    util_dynarray_clear(&ctx->local_pending_barriers_bos);
+ 

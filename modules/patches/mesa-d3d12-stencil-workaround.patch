@@ -1,0 +1,243 @@
+Mesa d3d12: work around the stencil-write device removal on Intel graphics
+under WSL2 (microsoft/WSL#12634). Both switches are off unless set:
+
+  D3D12_STENCIL_CLEAR_ELIDE=1   track the value each stencil plane is known to
+      hold (resources start zeroed) and drop clears to that value; draws with
+      stencil writes, blits and copies into stencil make it unknown. Most apps
+      clear stencil every frame and never write it.
+  D3D12_STENCIL_GUARD=abort|block   stop every remaining stencil write/test
+      before the GPU sees it: abort exits (status 134), block drops the
+      stencil part and carries on (stencil-based rendering will be wrong).
+
+Applies after mesa-d3d12-atomic-state-mask.patch and mesa-d3d12-tracelog.patch.
+
+diff -ruN a/src/gallium/drivers/d3d12/d3d12_blit.cpp b/src/gallium/drivers/d3d12/d3d12_blit.cpp
+--- a/src/gallium/drivers/d3d12/d3d12_blit.cpp
++++ b/src/gallium/drivers/d3d12/d3d12_blit.cpp
+@@ -28,6 +28,7 @@
+ #include "d3d12_format.h"
+ #include "d3d12_query.h"
+ #include "d3d12_resource.h"
++#include "d3d12_stencil_guard.h"
+ #include "d3d12_screen.h"
+ 
+ #include "util/u_blitter.h"
+@@ -635,6 +636,18 @@
+ {
+    struct d3d12_context *ctx = d3d12_context(pctx);
+ 
++   struct pipe_blit_info guarded;
++   if ((info->mask & PIPE_MASK_S) && d3d12_stencil_guard()) {
++      d3d12_stencil_guard_hit("blit into stencil");
++      guarded = *info; /* block mode: blit everything but stencil */
++      guarded.mask &= ~PIPE_MASK_S;
++      if (!guarded.mask)
++         return;
++      info = &guarded;
++   }
++   if (info->mask & PIPE_MASK_S)
++      d3d12_resource(info->dst.resource)->stencil_unknown = true; /* D3D12_STENCIL_CLEAR_ELIDE */
++
+    if (!info->render_condition_enable && ctx->current_predication) {
+       if (D3D12_DEBUG_BLIT & d3d12_debug)
+          debug_printf("D3D12 BLIT: Disable predication\n");
+diff -ruN a/src/gallium/drivers/d3d12/d3d12_context_graphics.cpp b/src/gallium/drivers/d3d12/d3d12_context_graphics.cpp
+--- a/src/gallium/drivers/d3d12/d3d12_context_graphics.cpp
++++ b/src/gallium/drivers/d3d12/d3d12_context_graphics.cpp
+@@ -37,6 +37,8 @@
+ #include "indices/u_primconvert.h"
+ #include "util/u_atomic.h"
+ #include "util/u_blitter.h"
++#include "d3d12_tracelog.h"
++#include "d3d12_stencil_guard.h"
+ #include "util/u_dual_blend.h"
+ #include "util/u_framebuffer.h"
+ #include "util/u_helpers.h"
+@@ -433,6 +435,11 @@
+ 
+    dsa->desc.DepthWriteMask = (D3D12_DEPTH_WRITE_MASK) depth_stencil_alpha->depth_writemask;
+ 
++   if (dsa->desc.StencilEnable && d3d12_stencil_guard() == D3D12_STENCIL_GUARD_BLOCK) {
++      d3d12_tlog("stencil guard: stencil test disabled in a depth/stencil state");
++      dsa->desc.StencilEnable = false;
++   }
++
+    return dsa;
+ }
+ 
+@@ -2046,6 +2053,39 @@
+                           bool render_condition_enabled)
+ {
+    struct d3d12_context *ctx = d3d12_context(pctx);
++
++   /* Workaround: D3D12_STENCIL_CLEAR_ELIDE=1 drops stencil clears when the
++    * stencil plane already holds the clear value. Any stencil write removes
++    * the device on Intel graphics under WSL2, and most applications clear
++    * stencil every frame without ever writing it. */
++   if ((clear_flags & PIPE_CLEAR_STENCIL) &&
++       (getenv("D3D12_STENCIL_CLEAR_ELIDE") || d3d12_stencil_guard())) {
++      struct d3d12_resource *zres = d3d12_resource(psurf->texture);
++      unsigned surf_w, surf_h;
++      pipe_surface_size(psurf, &surf_w, &surf_h);
++      bool whole = dstx == 0 && dsty == 0 && width >= surf_w && height >= surf_h &&
++                   psurf->texture->array_size <= 1 && psurf->texture->last_level == 0;
++      if (!zres->stencil_unknown && zres->stencil_value == (uint8_t)stencil) {
++         clear_flags &= ~PIPE_CLEAR_STENCIL;
++         d3d12_tlog("stencil clear elided value=%u", stencil & 0xff);
++         if (!clear_flags)
++            return;
++      } else if (d3d12_stencil_guard()) {
++         char what[96];
++         snprintf(what, sizeof(what), "stencil clear to %u (plane %s %u)", stencil & 0xff,
++                  zres->stencil_unknown ? "unknown, last" : "holds", zres->stencil_value);
++         d3d12_stencil_guard_hit(what);
++         clear_flags &= ~PIPE_CLEAR_STENCIL; /* block mode */
++         if (!clear_flags)
++            return;
++      } else {
++         d3d12_tlog("stencil clear kept value=%u (known=%d value=%u)", stencil & 0xff,
++                    !zres->stencil_unknown, zres->stencil_value);
++         zres->stencil_unknown = !whole;
++         zres->stencil_value = (uint8_t)stencil;
++      }
++   }
++
+    struct d3d12_surface *surf = d3d12_create_surface(d3d12_screen(pctx->screen), psurf);
+ 
+    if (!render_condition_enabled && ctx->current_predication)
+diff -ruN a/src/gallium/drivers/d3d12/d3d12_copy.cpp b/src/gallium/drivers/d3d12/d3d12_copy.cpp
+--- a/src/gallium/drivers/d3d12/d3d12_copy.cpp
++++ b/src/gallium/drivers/d3d12/d3d12_copy.cpp
+@@ -26,6 +26,7 @@
+ #include "d3d12_format.h"
+ #include "d3d12_query.h"
+ #include "d3d12_resource.h"
++#include "d3d12_stencil_guard.h"
+ #include "d3d12_screen.h"
+ 
+ #include "util/u_blitter.h"
+@@ -320,6 +321,13 @@
+    struct d3d12_context *ctx = d3d12_context(pctx);
+    struct d3d12_resource *dst = d3d12_resource(pdst);
+    struct d3d12_resource *src = d3d12_resource(psrc);
++   if (util_format_has_stencil(util_format_description(pdst->format))) {
++      if (d3d12_stencil_guard()) {
++         d3d12_stencil_guard_hit("copy into a stencil resource");
++         return; /* block mode: skip the copy */
++      }
++      dst->stencil_unknown = true; /* D3D12_STENCIL_CLEAR_ELIDE bookkeeping */
++   }
+    struct pipe_resource *staging_res = NULL;
+    const struct pipe_box *src_box = psrc_box;
+    struct pipe_box staging_box, dst_box;
+diff -ruN a/src/gallium/drivers/d3d12/d3d12_draw.cpp b/src/gallium/drivers/d3d12/d3d12_draw.cpp
+--- a/src/gallium/drivers/d3d12/d3d12_draw.cpp
++++ b/src/gallium/drivers/d3d12/d3d12_draw.cpp
+@@ -28,6 +28,7 @@
+ #include "d3d12_format.h"
+ #include "d3d12_query.h"
+ #include "d3d12_resource.h"
++#include "d3d12_stencil_guard.h"
+ #include "d3d12_root_signature.h"
+ #include "d3d12_screen.h"
+ #include "d3d12_surface.h"
+@@ -898,6 +899,26 @@
+ 
+    struct d3d12_context *ctx = d3d12_context(pctx);
+    struct d3d12_screen *screen = d3d12_screen(pctx->screen);
++
++#ifndef _GAMING_XBOX
++   /* D3D12_STENCIL_CLEAR_ELIDE bookkeeping: a draw that can write stencil
++    * makes the stencil contents unknown. */
++   {
++      struct d3d12_depth_stencil_alpha_state *zsa = ctx->gfx_pipeline_state.zsa;
++      if (zsa && zsa->desc.StencilEnable && ctx->fb.zsbuf.texture &&
++          util_format_has_stencil(util_format_description(ctx->fb.zsbuf.format))) {
++         bool writes = zsa->desc.FrontFace.StencilWriteMask || zsa->desc.BackFace.StencilWriteMask;
++         if (d3d12_stencil_guard()) {
++            char what[96];
++            snprintf(what, sizeof(what), "draw with stencil test, write masks 0x%x/0x%x",
++                     zsa->desc.FrontFace.StencilWriteMask, zsa->desc.BackFace.StencilWriteMask);
++            d3d12_stencil_guard_hit(what); /* abort mode exits here */
++         }
++         if (writes)
++            d3d12_resource(ctx->fb.zsbuf.texture)->stencil_unknown = true;
++      }
++   }
++#endif
+    struct d3d12_batch *batch;
+    struct pipe_resource *index_buffer = NULL;
+    unsigned index_offset = 0;
+diff -ruN a/src/gallium/drivers/d3d12/d3d12_resource.h b/src/gallium/drivers/d3d12/d3d12_resource.h
+--- a/src/gallium/drivers/d3d12/d3d12_resource.h
++++ b/src/gallium/drivers/d3d12/d3d12_resource.h
+@@ -60,6 +60,11 @@
+ 
+    util_once_flag logicop_texture_init_flag;
+    struct pipe_resource *logicop_texture;
++
++   /* D3D12_STENCIL_CLEAR_ELIDE: the value the whole stencil plane is known to
++    * hold (resources start zeroed), so clears to that value can be skipped. */
++   bool stencil_unknown;
++   uint8_t stencil_value;
+ };
+ 
+ struct d3d12_memory_object {
+diff -ruN a/src/gallium/drivers/d3d12/d3d12_stencil_guard.h b/src/gallium/drivers/d3d12/d3d12_stencil_guard.h
+--- a/src/gallium/drivers/d3d12/d3d12_stencil_guard.h
++++ b/src/gallium/drivers/d3d12/d3d12_stencil_guard.h
+@@ -0,0 +1,54 @@
++/* Test aid: D3D12_STENCIL_GUARD=abort|block stops every stencil write (and
++ * stencil test) from reaching the GPU, because on Intel graphics under
++ * WSL2 the first one removes the device. "abort" reports what the program was
++ * doing and exits before the command is submitted; "block" drops the stencil
++ * part and carries on (rendering that relies on stencil will be wrong). */
++#ifndef D3D12_STENCIL_GUARD_H
++#define D3D12_STENCIL_GUARD_H
++
++#include <stdbool.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <unistd.h>
++
++#include "d3d12_tracelog.h"
++
++enum d3d12_stencil_guard_mode {
++   D3D12_STENCIL_GUARD_OFF,
++   D3D12_STENCIL_GUARD_ABORT,
++   D3D12_STENCIL_GUARD_BLOCK,
++};
++
++static inline enum d3d12_stencil_guard_mode
++d3d12_stencil_guard(void)
++{
++   static int mode = -1;
++   if (mode < 0) {
++      const char *e = getenv("D3D12_STENCIL_GUARD");
++      mode = !e || !*e ? D3D12_STENCIL_GUARD_OFF :
++             !strcmp(e, "block") ? D3D12_STENCIL_GUARD_BLOCK : D3D12_STENCIL_GUARD_ABORT;
++   }
++   return (enum d3d12_stencil_guard_mode)mode;
++}
++
++static inline void
++d3d12_stencil_guard_hit(const char *what)
++{
++   /* Block mode hits on every frame: only the first one goes to stderr. */
++   static bool reported;
++   if (!reported || d3d12_stencil_guard() == D3D12_STENCIL_GUARD_ABORT) {
++      reported = true;
++      fprintf(stderr, "d3d12 stencil guard: %s%s\n", what,
++              d3d12_stencil_guard() == D3D12_STENCIL_GUARD_BLOCK
++                 ? " (blocked; further hits only in D3D12_TRACE_LOG)" : "");
++   }
++   d3d12_tlog("stencil guard: %s", what);
++   if (d3d12_stencil_guard() == D3D12_STENCIL_GUARD_ABORT) {
++      fprintf(stderr, "d3d12 stencil guard: exiting before the GPU sees it\n");
++      fflush(stderr);
++      _exit(134);
++   }
++}
++
++#endif
