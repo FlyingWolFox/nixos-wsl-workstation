@@ -97,7 +97,10 @@
   exact), so the encoder input is wrong and decoded frames are grey; unknown
   whether a GPU-side input (e.g. from KWin's GL texture) is affected.
   (c) hevc_vaapi hangs forever (fence never signals, no TDR); av1 trips an
-  ffmpeg assertion. Also: kpipewire's VA-API encoder takes dmabufs only. 5. presentation without
+  ffmpeg assertion; (d) H.264 *decode* returns macroblock garbage too, so
+  hardware decode for applications does not work either. Also: kpipewire's
+  VA-API encoder takes dmabufs only. Full notes and an upstream report draft:
+  ~/rdp-work/vaapi/NOTES.md, bug-report-draft.md. 5. presentation without
   encoding (shared memory via WSL's section-backed virtiofs device, Windows-side
   viewer). xrdp rejected (X11 only, llvmpipe, still CPU x264). Note: krdp's
   x264 is already ultrafast + zerolatency, not veryfast.
