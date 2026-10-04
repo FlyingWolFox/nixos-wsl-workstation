@@ -117,8 +117,14 @@
   queued rate); msrdc's single decode thread was the limit at ~60-100 MB/s
   with 1600-byte PDUs, ~140-230 MB/s with 16256-byte ones. Open:
   - Full-screen motion is client-bound (~15-24 fps at 9 MB/frame). Next
-    lever is fewer bytes or no RDP for pixels: the shared-memory
-    presentation idea (5.). Lossless codecs, checked 2026-10-04: all decode
+    lever is no RDP for pixels: shared memory. Probe done 2026-10-04
+    (~/rdp-work/shm/NOTES.md): the `wslg` virtiofs DAX device gives sections
+    both sides map at RAM speed (Linux writes a full frame in 0.4 ms, Windows
+    reads it in 0.7 ms, plain OpenFileMapping on Windows). Prototype of
+    msrdc's RAIL + gfxredir route (as WSLg does; ~/rdp-work/shm/proto):
+    full-frame 1920x1200 at 50-57 fps, msrdc 18% of one core, host 8%
+    (uncompressed RDP: 15-24 fps, decode thread pegged, host ~25%). Being
+    integrated into krdp (RAIL session, the desktop as one window). Lossless codecs, checked 2026-10-04: all decode
     on the CPU in msrdc (hardware only for H.264/AV1). FreeRDP encodes only
     Planar (ClearCodec and ZGFX compression are stubs); Planar tested
     (~/rdp-work/copies/patches/krdp-planar-experiment.patch): huge ratio on
@@ -131,7 +137,9 @@
   - Excess damage: in one long-running session every animation frame
     reported the whole visible desktop as damaged (4-6 MB/frame for a 300x300
     window; plasmashell was not committing, no KWin effects loaded; scale
-    100% vs 125% made no difference). Gone after a session restart. Watch for
+    100% vs 125% made no difference). Gone after a session restart; in the
+    fresh session about 1 frame in 3 of a 300x300 gears window still carried
+    a region from the window's top-left to the screen's bottom-right corner. Watch for
     it (`raw rect` debug lines in ~/rdp-work/copies' stats build) and find
     which item repaints if it comes back.
 
