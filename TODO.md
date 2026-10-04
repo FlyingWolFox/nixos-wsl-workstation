@@ -102,7 +102,10 @@
   GFX codec over hvsocket. Uncompressed prototype v1 (2026-10-04,
   ~/rdp-work/uncompressed/NOTES.md): full frames work (~59 fps, lossless,
   local client) but cost krdp as much CPU as H.264 (~6 copies of 340 MB/s);
-  v2 needs KWin's damage rects (send only changed areas) and fewer copies;
+  v2 (damage rects + shadow buffer in krdp, same notes): msrdc over hvsocket
+  ~59 fps with krdp at 34% vCPU / host 15% (H.264: 91% / 22%); full-screen
+  motion ~45 fps at about H.264's cost. Next: productionise (per-connection
+  codec, vsock listener, msrdc launcher, module option);
 
   4. GPU encode, investigated 2026-10-04 (driver .9033, Mesa 26.1.8; tools,
   debug patch and notes in ~/rdp-work/vaapi): VA-API needs
