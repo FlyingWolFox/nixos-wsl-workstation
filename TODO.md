@@ -127,10 +127,14 @@
     integrated into krdp (RAIL session, the desktop as one window):
     krdp-vsock-shared-window.patch, plasma-rdp-connect's default since
     2026-10-04. Full-screen motion 40-49 fps (glxgears' own limit) at krdp
-    23% / host 16%; small animation 57-59 fps at 7%. To check in use: Meta
-    key and Alt+Tab (go to Windows in RemoteApp mode?), cursor shapes,
-    clipboard, minimize/restore from the taskbar, Windows display scaling
-    other than 100%, sleep/resume, msrdc reconnect. Possible next: KWin
+    23% / host 16%; small animation 57-59 fps at 7%. Checked by the user:
+    smooth large drags, low lag, sharp with Windows display scaling, Plasma cursor
+    shapes, minimize/restore like any borderless app (Meta+Down). Clipboard
+    fixed 2026-10-04 (krdp-plasma-clipboard.patch: never wired in --plasma
+    mode). Open: Meta and Alt+Tab go to Windows (try keyboardhook:i:1, else
+    a Windows-side keyboard hook forwarding to krdp); the window opens
+    without focus (Windows' foreground lock, msrdc started from WSL); sleep/
+    resume and msrdc reconnect untested. Possible next: KWin
     writing straight into the shared buffer (skip krdp's copy), two
     buffers to write while msrdc reads. Lossless codecs, checked 2026-10-04: all decode
     on the CPU in msrdc (hardware only for H.264/AV1). FreeRDP encodes only

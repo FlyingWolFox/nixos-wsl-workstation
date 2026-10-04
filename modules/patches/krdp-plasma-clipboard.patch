@@ -1,0 +1,118 @@
+krdp: share the clipboard in --plasma mode.
+
+PlasmaScreencastV1Session::setClipboardData was a stub and nothing watched
+the Plasma clipboard, so in --plasma mode (ours) the clipboard was never
+shared in either direction, whatever the client allowed. Now done as
+PortalSession does it, through KSystemClipboard. Two fixes on top, needed
+with msrdc: our own setClipboardData() comes back through KSystemClipboard
+(several times per change); offering that text back made msrdc take over
+the Windows clipboard with it and then reject the next real offer
+(CB_RESPONSE_FAIL), so text set from the client is not offered back, and
+repeated offers of unchanged text are dropped until the client owns the
+clipboard again. Tested 2026-10-04 with msrdc (RemoteApp and desktop mode):
+text both ways.
+
+diff --git a/src/Clipboard.cpp b/src/Clipboard.cpp
+index 620c38a..3d87494 100644
+--- a/src/Clipboard.cpp
++++ b/src/Clipboard.cpp
+@@ -41,6 +41,7 @@ public:
+ 
+     bool enabled = false;
+     const QMimeData *serverData = nullptr;
++    QString offeredText; // last text offered to the client
+     std::unique_ptr<QMimeData> clientData;
+ 
+     template<typename>
+@@ -175,6 +176,12 @@ void Clipboard::sendServerData()
+     if (!d->serverData || !d->enabled) {
+         return;
+     }
++    // KSystemClipboard reports one change several times; offer it once.
++    const QString text = d->serverData->text();
++    if (text == d->offeredText) {
++        return;
++    }
++    d->offeredText = text;
+ 
+     CLIPRDR_FORMAT format = {};
+     format.formatId = CF_UNICODETEXT;
+@@ -190,6 +197,8 @@ void Clipboard::sendServerData()
+ 
+ uint32_t Clipboard::Private::onClientFormatList(const CLIPRDR_FORMAT_LIST *formatList)
+ {
++    // The client owns the clipboard now: the next server text is new to it.
++    offeredText.clear();
+     for (uint32_t i = 0; i < formatList->numFormats; ++i) {
+         auto format = formatList->formats[i];
+ 
+diff --git a/src/PlasmaScreencastV1Session.cpp b/src/PlasmaScreencastV1Session.cpp
+index c2a6dd0..36c938a 100644
+--- a/src/PlasmaScreencastV1Session.cpp
++++ b/src/PlasmaScreencastV1Session.cpp
+@@ -4,7 +4,9 @@
+ 
+ #include "PlasmaScreencastV1Session.h"
+ 
++#include <KSystemClipboard>
+ #include <QGuiApplication>
++#include <QMimeData>
+ #include <QMouseEvent>
+ #include <QQueue>
+ #include <QScreen>
+@@ -157,6 +159,7 @@ public:
+     Screencasting m_screencasting;
+     ScreencastingStream *request = nullptr;
+     FakeInput *remoteInterface = nullptr;
++    QString clipboardFromClient; // last text set from the RDP client
+ };
+ 
+ PlasmaScreencastV1Session::PlasmaScreencastV1Session()
+@@ -165,6 +168,32 @@ PlasmaScreencastV1Session::PlasmaScreencastV1Session()
+ {
+     d->remoteInterface = new FakeInput();
+     d->remoteInterface->authenticate(QStringLiteral("krdpserver"), QString());
++
++    // Clipboard, as PortalSession does it (was a stub here: the clipboard was
++    // never shared in --plasma mode).
++    connect(KSystemClipboard::instance(), &KSystemClipboard::changed, this, [this](QClipboard::Mode mode) {
++        if (mode != QClipboard::Clipboard) {
++            return;
++        }
++        auto data = KSystemClipboard::instance()->mimeData(mode);
++        if (!data) {
++            return;
++        }
++        // Our own setClipboardData() coming back, possibly several times:
++        // offering it to the client again made msrdc take over the Windows
++        // clipboard with the same text and reject the next real offer.
++        if (data->hasText() && data->text() == d->clipboardFromClient) {
++            return;
++        }
++        // KSystemClipboard keeps ownership of what it returns; Clipboard takes
++        // ownership of what it gets.
++        auto copy = new QMimeData();
++        const auto formats = data->formats();
++        for (const auto &format : formats) {
++            copy->setData(format, data->data(format));
++        }
++        Q_EMIT clipboardDataChanged(copy);
++    });
+ }
+ 
+ PlasmaScreencastV1Session::~PlasmaScreencastV1Session()
+@@ -301,7 +330,13 @@ void PlasmaScreencastV1Session::sendEvent(const std::shared_ptr<QEvent> &event)
+ 
+ void PlasmaScreencastV1Session::setClipboardData(std::unique_ptr<QMimeData> data)
+ {
+-    Q_UNUSED(data);
++    // KSystemClipboard takes ownership
++    if (data) {
++        d->clipboardFromClient = data->text();
++        KSystemClipboard::instance()->setMimeData(data.release(), QClipboard::Clipboard);
++    } else {
++        KSystemClipboard::instance()->clear(QClipboard::Clipboard);
++    }
+ }
+ 
+ void PlasmaScreencastV1Session::onPacketReceived(const PipeWireEncodedStream::Packet &data)

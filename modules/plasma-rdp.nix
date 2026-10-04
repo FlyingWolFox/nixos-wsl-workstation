@@ -197,6 +197,8 @@ in
               # Local: RemoteApp clients on vsock get the desktop as one
               # window presented from shared memory, nothing encoded.
               ./patches/krdp-vsock-shared-window.patch
+              # Local: the clipboard was never shared in --plasma mode.
+              ./patches/krdp-plasma-clipboard.patch
             ];
           });
         }
@@ -591,7 +593,7 @@ in
       powershell=/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe
       [ -x "$msrdc" ] || { echo "plasma-rdp-connect: $msrdc not found" >&2; exit 1; }
       rdp="$state/msrdc-$mode.rdp"
-      if [ ! -s "$rdp" ] || [ "$state/password" -nt "$rdp" ]; then
+      if [ ! -s "$rdp" ] || [ "$state/password" -nt "$rdp" ] || ! grep -q redirectclipboard "$rdp"; then
         blob=$(cd /mnt/c && KRDP_PW="$(cat "$state/password")" WSLENV=KRDP_PW "$powershell" -NoProfile -Command \
           '$s = ConvertTo-SecureString -String $env:KRDP_PW -AsPlainText -Force; ConvertFrom-SecureString $s' </dev/null | tr -d '\r\n')
         [ -n "$blob" ] || { echo "plasma-rdp-connect: could not encrypt the password with PowerShell" >&2; exit 1; }
@@ -603,6 +605,7 @@ in
         (umask 077; printf '%s\r\n' "username:s:${user}" "password 51:b:$blob" \
           "hvsocketenabled:i:1" "enablecredsspsupport:i:1" "authentication level:i:0" \
           "prompt for credentials:i:0" "disableconnectionsharing:i:1" "audiomode:i:2" \
+          "redirectclipboard:i:1" \
           "''${extra[@]}" > "$rdp")
       fi
       winpath="\\\\wsl.localhost\\''${WSL_DISTRO_NAME:-NixOS}$(printf '%s' "$rdp" | tr / '\\')"
