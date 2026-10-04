@@ -51,20 +51,21 @@
 { config, lib, pkgs, ... }:
 
 let
-  # Geometry of the virtual monitor krdp asks KWin for, in pixels at scale 1.
-  # Every stage (compositing, readback, colour conversion, x264, decoding)
-  # costs in proportion to this. 1536x960 shown full screen on a 1920x1200
-  # panel looks like 125% scaling and costs 36% less than native. On llvmpipe
-  # a continuously updating screen gave 1536x960 ~16 fps, 1280x800 ~19 fps;
-  # with the GPU compositing KWin is no longer the bottleneck (see the
-  # header), so smaller buys little and looks soft.
-  #
-  # Do not change the display scale inside the session: krdp maps pointer
-  # coordinates assuming scale 1, so any other scale offsets every click. And
-  # asking KWin for a scale here does not work either: it multiplies the pixel
-  # size instead (1920x1200@1.25 produced a 2400x1500 output at scale 1).
-  width = 1536;
-  height = 960;
+  # Geometry of the virtual monitor krdp asks KWin for, in pixels: the
+  # client's screen size, so msrdc full screen shows it 1:1 (sharp).
+  # Until 2026-10-04 this was 1536x960 stretched by the client (blurry), to
+  # keep H.264's cost down; the uncompressed vsock path costs in proportion to
+  # what changes instead, so native size is cheap there. H.264 clients (mstsc
+  # over TCP) pay ~56% more per frame.
+  width = 1920;
+  height = 1200;
+  # Initial Plasma scale of the RDP monitor: the krdp unit's loop sets it only
+  # when KWin has no saved setting for that monitor yet, so a scale chosen
+  # later in System Settings (e.g. 110%) stays. krdp follows whatever the
+  # scale is (krdp-pointer-live-geometry.patch). Do not ask for a scale in
+  # --virtual-monitor: KWin turns WxH@S into a W*S x H*S pixel output at
+  # scale 1.
+  rdpScale = 1.25;
   # Not 3389: that port belongs to the Windows RDP service, and mstsc refuses
   # localhost on it anyway.
   rdpPort = 3390;
@@ -167,6 +168,9 @@ in
               # Local: also listen on vsock; vsock clients (msrdc over a
               # Hyper-V socket) get uncompressed video instead of H.264.
               ./patches/krdp-vsock-uncompressed.patch
+              # Local: clicks follow the monitor's live geometry, so any Plasma
+              # scale on it works (was: offset for every scale but 100%).
+              ./patches/krdp-pointer-live-geometry.patch
             ];
           });
         }
@@ -398,15 +402,24 @@ in
       pid=$!
       # KWin always keeps its fixed output (Virtual-0), so while a client is
       # connected there would be two screens and the panel would sit on the
-      # invisible one. Disable Virtual-0 whenever the RDP monitor is up. KWin
-      # stores the arrangement per output combination, so after the first time
-      # it applies the layout itself and this loop finds nothing to do.
+      # invisible one. Disable Virtual-0 whenever the RDP monitor is up, and
+      # give a new RDP monitor its initial scale (rdpScale, see there). KWin
+      # stores the arrangement per output combination, so after the first
+      # time it applies the layout itself and this loop finds nothing to do.
       (
         while kill -0 "$pid" 2>/dev/null; do
-          if kscreen-doctor -j 2>/dev/null \
-             | jq -e '[.outputs[] | select(.enabled)] | length > 1 and any(.[]; .name == "Virtual-0")' >/dev/null 2>&1; then
+          outputs=$(kscreen-doctor -j 2>/dev/null) || outputs='{"outputs":[]}'
+          if jq -e '[.outputs[] | select(.enabled)] | length > 1 and any(.[]; .name == "Virtual-0")' <<<"$outputs" >/dev/null 2>&1; then
             kscreen-doctor output.Virtual-0.disable >/dev/null 2>&1 || true
           fi
+          # Only monitors KWin has no saved setting for (kwinoutputconfig.json,
+          # per connector name), so a scale chosen in System Settings stays.
+          # By id: kscreen-doctor's output.<name>.<setting> cannot take names
+          # with dots.
+          saved=$(jq -c '[.[] | select(.name == "outputs") | .data[].connectorName]' "$HOME/.config/kwinoutputconfig.json" 2>/dev/null) || saved='[]'
+          for id in $(jq -r --argjson saved "''${saved:-[]}" '.outputs[] | select(.enabled and .name != "Virtual-0" and (.name as $n | $saved | index($n) | not)) | .id' <<<"$outputs" 2>/dev/null); do
+            kscreen-doctor output."$id".scale.${toString rdpScale} >/dev/null 2>&1 || true
+          done
           sleep 3
         done
       ) &

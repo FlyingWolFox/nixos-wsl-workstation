@@ -1,0 +1,47 @@
+krdp: map pointer positions onto the virtual monitor's live geometry.
+
+PlasmaScreencastV1Session mapped client positions through a logical size
+recorded once at stream creation (from the requested size, or with
+krdp-virtual-monitor-stream-size.patch from size / scale, which is only
+right on KWin's DRM backend). A Plasma scale set on the monitor afterwards
+(125% here, or anything chosen in System Settings) was never seen: clicks
+landed 1.25x too far from the top left, or 0.8x with the size requested
+pre-divided. KWin takes fake-input absolute motion in global logical
+coordinates, so use the monitor's QScreen geometry (position and logical
+size) at every move; the recorded size stays as fallback.
+
+--- a/src/PlasmaScreencastV1Session.cpp
++++ b/src/PlasmaScreencastV1Session.cpp
+@@ -7,6 +7,7 @@
+ #include <QGuiApplication>
+ #include <QMouseEvent>
+ #include <QQueue>
++#include <QScreen>
+ #include <QWaylandClientExtensionTemplate>
+ #include <qpa/qplatformnativeinterface.h>
+ 
+@@ -224,7 +225,23 @@
+     case QEvent::MouseMove: {
+         auto me = std::static_pointer_cast<QMouseEvent>(event);
+         auto position = me->position();
+-        auto logicalPosition = QPointF{(position.x() / size().width()) * logicalSize().width(), (position.y() / size().height()) * logicalSize().height()};
++        // Absolute motion is in KWin's global logical space. Map onto the
++        // virtual monitor's live geometry (position and logical size), so a
++        // scale set in Plasma, also later, is followed; the size recorded at
++        // stream creation is only the fallback.
++        QRectF target{QPointF(), QSizeF(logicalSize())};
++        if (auto vm = virtualMonitor()) {
++            const QString outputName = QStringLiteral("Virtual-") + vm->name;
++            const auto screens = qGuiApp->screens();
++            for (QScreen *screen : screens) {
++                if (screen->name() == outputName) {
++                    target = screen->geometry();
++                    break;
++                }
++            }
++        }
++        auto logicalPosition = QPointF{target.x() + position.x() / size().width() * target.width(),
++                                       target.y() + position.y() / size().height() * target.height()};
+         d->remoteInterface->pointer_motion_absolute(wl_fixed_from_double(logicalPosition.x()), wl_fixed_from_double(logicalPosition.y()));
+         break;
+     }
