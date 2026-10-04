@@ -99,7 +99,11 @@
   ~124 MB/s; uncompressed 1536x960@60 is ~340 MB/s, so encoder-free frames
   are viable over hvsocket only. Next: krdp listening on AF_VSOCK itself, a
   launcher for msrdc (VM ID changes per boot), and the uncompressed/planar
-  GFX codec over hvsocket;
+  GFX codec over hvsocket. Uncompressed prototype v1 (2026-10-04,
+  ~/rdp-work/uncompressed/NOTES.md): full frames work (~59 fps, lossless,
+  local client) but cost krdp as much CPU as H.264 (~6 copies of 340 MB/s);
+  v2 needs KWin's damage rects (send only changed areas) and fewer copies;
+
   4. GPU encode, investigated 2026-10-04 (driver .9033, Mesa 26.1.8; tools,
   debug patch and notes in ~/rdp-work/vaapi): VA-API needs
   `GALLIUM_DRIVER=d3d12` to initialise on the vgem node. Three separate
