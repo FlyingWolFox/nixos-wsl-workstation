@@ -1,0 +1,491 @@
+krdp: fewer copies and flow control on the uncompressed (vsock) path.
+
+Measured 2026-10-04 with msrdc over hvsocket, together with
+kpipewire-raw-pooled-packets.patch, freerdp-dvc-large-pdus.patch and
+glibc malloc tunables on the unit (the krdp share of each is noted):
+
+- Transport writes are batched while the virtual channel queue is drained
+  (WritePdu replaced through freerdp_set_io_callbacks). FreeRDP sent every
+  dynamic channel PDU as its own TLS record and send() call. krdp CPU per MB
+  -44% on its own.
+- Flow control: the raw sender waits until the previous frame has left
+  FreeRDP's channel queue (RdpConnection::waitChannelDataSent, 200 ms
+  timeout). The queue is unbounded and the raw path paced only by the
+  requested rate, while msrdc suspends frame acknowledgements: when the client
+  was slower than the screen, whole frames piled up (latency rising to
+  seconds, RTT 60+ ms, and a quarter of krdp's CPU in WinPR's linear queue
+  growth). Changes meanwhile merge in the shadow image as before. Earlier
+  "fps" figures for full-screen motion were what krdp queued, not what msrdc
+  received.
+- The packets that arrived since the last send are sent as they are when they
+  cover the dirty region (the normal case) instead of being packed again from
+  the shadow into fresh per-rectangle buffers; the fallback packs into one
+  reused buffer.
+
+Result, full-screen glxgears at 1920x1200: krdp ~100% of a vCPU at 6-11
+frames/s actually delivered -> ~45-55% at 20-24 frames/s (~2.3 instead of
+~9.5 ms of krdp CPU per MB); a 300x300 animation: krdp 18% -> 9%. Pictures
+identical to the session's (pixel compare). Applies after
+krdp-pointer-live-geometry.patch.
+
+diff --git a/src/PeerContext_p.h b/src/PeerContext_p.h
+index 7e5f221..0ea9ff7 100644
+--- a/src/PeerContext_p.h
++++ b/src/PeerContext_p.h
+@@ -14,6 +14,7 @@ class InputHandler;
+ class VideoStream;
+ class NetworkDetection;
+ class Clipboard;
++struct WriteBatch;
+ 
+ /**
+  * Extension of the FreeRDP Peer Context used to store extra data for KRdp.
+@@ -31,6 +32,9 @@ struct PeerContext {
+     Clipboard *clipboard = nullptr;
+ 
+     HANDLE virtualChannelManager = nullptr;
++
++    // Coalesces transport writes, see RdpConnection.cpp.
++    WriteBatch *writeBatch = nullptr;
+ };
+ 
+ // Convenience method to get the PeerContext instance for a specific FreeRDP peer.
+diff --git a/src/RdpConnection.cpp b/src/RdpConnection.cpp
+index af74e36..b4de798 100644
+--- a/src/RdpConnection.cpp
++++ b/src/RdpConnection.cpp
+@@ -10,6 +10,9 @@
+ #include "RdpConnection.h"
+ 
+ #include <filesystem>
++#include <condition_variable>
++#include <mutex>
++#include <vector>
+ #include <optional>
+ 
+ #include <fcntl.h>
+@@ -23,6 +26,7 @@
+ 
+ #include <freerdp/channels/wtsvc.h>
+ #include <freerdp/freerdp.h>
++#include <freerdp/transport_io.h>
+ #include <freerdp/server/cliprdr.h>
+ 
+ #include <freerdp/channels/drdynvc.h>
+@@ -195,6 +199,55 @@ BOOL suppressOutput(rdpContext *context, uint8_t allow, const RECTANGLE_16 *)
+     return FALSE;
+ }
+ 
++/**
++ * Coalesces the transport writes made while the virtual channel queue is
++ * drained. FreeRDP splits dynamic channel data into PDUs of at most 1600
++ * bytes and sends each through its own TLS record and send() call: ~6000 per
++ * full uncompressed frame. While corked, PDUs are appended here in order
++ * (also those written by other threads meanwhile) and go out as one TLS
++ * write when the drain ends or the batch reaches its limit.
++ */
++struct WriteBatch {
++    std::mutex mutex;
++    bool corked = false;
++    std::vector<BYTE> buffer;
++    pTransportRWFkt write = nullptr; // FreeRDP's own WritePdu
++    static constexpr size_t limit = 256 * 1024;
++
++    // Called with mutex held.
++    bool flush(rdpTransport *transport)
++    {
++        if (buffer.empty()) {
++            return true;
++        }
++        wStream *s = Stream_New(buffer.data(), buffer.size());
++        if (!s) {
++            return false;
++        }
++        Stream_SetPosition(s, buffer.size());
++        const int status = write(transport, s);
++        Stream_Free(s, FALSE);
++        buffer.clear();
++        return status >= 0;
++    }
++};
++
++static int batchedWritePdu(rdpTransport *transport, wStream *s)
++{
++    auto context = reinterpret_cast<PeerContext *>(transport_get_context(transport));
++    WriteBatch *batch = context->writeBatch;
++    std::lock_guard lock(batch->mutex);
++    if (!batch->corked) {
++        return batch->write(transport, s);
++    }
++    const size_t length = Stream_GetPosition(s);
++    batch->buffer.insert(batch->buffer.end(), Stream_Buffer(s), Stream_Buffer(s) + length);
++    if (batch->buffer.size() >= WriteBatch::limit && !batch->flush(transport)) {
++        return -1;
++    }
++    return int(length);
++}
++
+ class KRDP_NO_EXPORT RdpConnection::Private
+ {
+ public:
+@@ -213,6 +266,15 @@ public:
+ 
+     freerdp_peer *peer = nullptr;
+ 
++    WriteBatch writeBatch;
++
++    // Units of channel data queued by senders / known to be sent (see
++    // channelDataQueued()).
++    std::mutex channelMutex;
++    std::condition_variable channelSent;
++    quint64 channelQueued = 0;
++    quint64 channelDrained = 0;
++
+     std::jthread thread;
+ };
+ 
+@@ -303,6 +365,20 @@ bool RdpConnection::isVsock() const
+     return d->vsock;
+ }
+ 
++void RdpConnection::channelDataQueued()
++{
++    std::lock_guard lock(d->channelMutex);
++    d->channelQueued++;
++}
++
++bool RdpConnection::waitChannelDataSent(std::chrono::milliseconds timeout)
++{
++    std::unique_lock lock(d->channelMutex);
++    return d->channelSent.wait_for(lock, timeout, [this] {
++        return d->channelDrained == d->channelQueued;
++    });
++}
++
+ KRdp::VideoStream *RdpConnection::videoStream() const
+ {
+     return d->videoStream.get();
+@@ -348,6 +424,17 @@ void RdpConnection::initialize()
+     auto context = reinterpret_cast<PeerContext *>(d->peer->context);
+     context->connection = this;
+ 
++    if (auto io = freerdp_get_io_callbacks(d->peer->context)) {
++        rdpTransportIo batched = *io;
++        d->writeBatch.write = io->WritePdu;
++        d->writeBatch.buffer.reserve(WriteBatch::limit + 64 * 1024);
++        batched.WritePdu = batchedWritePdu;
++        context->writeBatch = &d->writeBatch;
++        if (!freerdp_set_io_callbacks(d->peer->context, &batched)) {
++            qCWarning(KRDP) << "Could not install the batched transport writer";
++        }
++    }
++
+     auto settings = d->peer->context->settings;
+ 
+     auto certificate = freerdp_certificate_new_from_file(d->server->tlsCertificate().string().data());
+@@ -468,9 +555,32 @@ void RdpConnection::run(std::stop_token stopToken)
+             }
+         }
+ 
+-        if (WaitForSingleObject(channelEvent, 0) == WAIT_OBJECT_0 && WTSVirtualChannelManagerCheckFileDescriptor(context->virtualChannelManager) != TRUE) {
+-            qCDebug(KRDP) << "Unable to check Virtual Channel Manager file descriptor, closing connection";
+-            break;
++        if (WaitForSingleObject(channelEvent, 0) == WAIT_OBJECT_0) {
++            {
++                std::lock_guard lock(d->writeBatch.mutex);
++                d->writeBatch.corked = true;
++            }
++            const bool drained = WTSVirtualChannelManagerCheckFileDescriptor(context->virtualChannelManager) == TRUE;
++            bool flushed;
++            {
++                std::lock_guard lock(d->writeBatch.mutex);
++                d->writeBatch.corked = false;
++                flushed = d->writeBatch.flush(freerdp_get_transport(d->peer->context));
++            }
++            if (!drained || !flushed) {
++                qCDebug(KRDP) << "Unable to check Virtual Channel Manager file descriptor, closing connection";
++                break;
++            }
++            // The queue was empty when the drain ended. A unit finished
++            // queueing just after that is counted as sent one drain early;
++            // its last messages already set the channel event, so they go
++            // out on the next pass. Counting it late instead could stall the
++            // sender until its timeout.
++            {
++                std::lock_guard lock(d->channelMutex);
++                d->channelDrained = d->channelQueued;
++            }
++            d->channelSent.notify_all();
+         }
+ 
+         if (d->peer->connected && WTSVirtualChannelManagerIsChannelJoined(context->virtualChannelManager, CLIPRDR_SVC_CHANNEL_NAME)) {
+diff --git a/src/RdpConnection.h b/src/RdpConnection.h
+index e41efaa..2422da9 100644
+--- a/src/RdpConnection.h
++++ b/src/RdpConnection.h
+@@ -4,6 +4,7 @@
+ 
+ #pragma once
+ 
++#include <chrono>
+ #include <memory>
+ #include <thread>
+ 
+@@ -106,6 +107,16 @@ public:
+      */
+     bool isVsock() const;
+ 
++    /**
++     * Flow control for senders that queue data on dynamic channels faster
++     * than the client takes it (the uncompressed video path): FreeRDP's
++     * channel queue is unbounded. Call channelDataQueued() after queueing a
++     * unit of data (a frame); waitChannelDataSent() returns once everything
++     * queued so far has been handed to the transport, or after the timeout.
++     */
++    void channelDataQueued();
++    bool waitChannelDataSent(std::chrono::milliseconds timeout);
++
+ private:
+     friend BOOL peerCapabilities(freerdp_peer *);
+     friend BOOL peerActivate(freerdp_peer *);
+diff --git a/src/VideoStream.cpp b/src/VideoStream.cpp
+index 330787e..a86ffcb 100644
+--- a/src/VideoStream.cpp
++++ b/src/VideoStream.cpp
+@@ -11,6 +11,7 @@
+ 
+ #include <algorithm>
+ #include <condition_variable>
++#include <vector>
+ 
+ #include <QDateTime>
+ #include <QImage>
+@@ -141,6 +142,13 @@ public:
+     std::mutex shadowMutex;
+     QImage shadow; // Format_RGB32: B, G, R, X in memory, as GFX XRGB_8888 wants
+     QRegion dirty;
++    // The raw packets applied since the last send and whether they still
++    // describe all of dirty; if so they are sent as they are, without packing
++    // the rectangles again from the shadow.
++    std::vector<QByteArray> dirtyPackets;
++    qsizetype dirtyPacketBytes = 0;
++    bool dirtyPacketsComplete = true;
++    QByteArray packBuffer; // submission thread only
+     std::condition_variable shadowChanged;
+     std::chrono::steady_clock::time_point lastRawSend;
+     QQueue<FrameRateEstimate> frameRateEstimates;
+@@ -217,6 +225,12 @@ bool VideoStream::initialize()
+                         return !d->dirty.isEmpty() || d->pendingReset || token.stop_requested();
+                     });
+                 }
++                // FreeRDP queues channel data without limit: wait until the
++                // previous frame has gone out before taking the next one, or
++                // frames pile up in the queue (latency and memory grow) when
++                // the client is slower than the screen. Changes meanwhile
++                // merge in the shadow image.
++                d->session->waitChannelDataSent(std::chrono::milliseconds(200));
+                 const auto interval = std::chrono::microseconds(1000000 / std::max(1, d->requestedFrameRate.load()));
+                 const auto next = d->lastRawSend + interval;
+                 if (std::chrono::steady_clock::now() < next) {
+@@ -291,45 +305,75 @@ void VideoStream::queueFrame(const KRdp::VideoFrame &frame)
+     d->frameQueue.append(frame);
+ }
+ 
+-void VideoStream::applyRawFrame(const VideoFrame &frame)
++namespace
+ {
+-    const auto *data = reinterpret_cast<const uint8_t *>(frame.data.constData());
+-    const qsizetype size = frame.data.size();
++struct RawRect {
++    QRect rect;
++    const char *pixels; // rect.height() rows of rect.width() * 4 bytes
++};
++
++// Parses and validates a kpipewire raw packet ("KRW1", see
++// kpipewire-raw-frames.patch).
++bool parseRawPacket(const QByteArray &packet, QSize *size, std::vector<RawRect> *rects)
++{
++    const auto *data = reinterpret_cast<const uint8_t *>(packet.constData());
++    const qsizetype length = packet.size();
+     auto get32 = [data](qsizetype offset) {
+         uint32_t v;
+         memcpy(&v, data + offset, 4);
+         return v;
+     };
+-    if (size < 16 || memcmp(data, "KRW1", 4) != 0) {
+-        return;
++    if (length < 16 || memcmp(data, "KRW1", 4) != 0) {
++        return false;
+     }
+     const uint32_t width = get32(4), height = get32(8), count = get32(12);
+-    if (width == 0 || height == 0 || width > 16384 || height > 16384 || count > 4096 || size < 16 + qsizetype(count) * 16) {
+-        return;
+-    }
+-
+-    std::lock_guard lock(d->shadowMutex);
+-    if (d->shadow.size() != QSize(width, height)) {
+-        d->shadow = QImage(width, height, QImage::Format_RGB32);
+-        d->shadow.fill(Qt::black);
+-        d->dirty = QRect(0, 0, width, height);
++    if (width == 0 || height == 0 || width > 16384 || height > 16384 || count > 4096 || length < 16 + qsizetype(count) * 16) {
++        return false;
+     }
++    *size = QSize(width, height);
++    rects->clear();
+     qsizetype offset = 16 + qsizetype(count) * 16;
+     for (uint32_t i = 0; i < count; ++i) {
+         const QRect r(get32(16 + i * 16), get32(20 + i * 16), get32(24 + i * 16), get32(28 + i * 16));
+-        if (!QRect(0, 0, width, height).contains(r)) {
+-            return;
+-        }
+-        const qsizetype rowBytes = qsizetype(r.width()) * 4;
+-        if (offset + rowBytes * r.height() > size) {
+-            return;
++        const qsizetype bytes = qsizetype(r.width()) * r.height() * 4;
++        if (r.isEmpty() || !QRect(QPoint(0, 0), *size).contains(r) || offset + bytes > length) {
++            return false;
+         }
+-        for (int y = 0; y < r.height(); ++y) {
+-            memcpy(d->shadow.scanLine(r.y() + y) + r.x() * 4, data + offset, rowBytes);
+-            offset += rowBytes;
++        rects->push_back({r, packet.constData() + offset});
++        offset += bytes;
++    }
++    return true;
++}
++}
++
++void VideoStream::applyRawFrame(const VideoFrame &frame)
++{
++    QSize size;
++    std::vector<RawRect> rects;
++    if (!parseRawPacket(frame.data, &size, &rects)) {
++        return;
++    }
++
++    std::lock_guard lock(d->shadowMutex);
++    if (d->shadow.size() != size) {
++        d->shadow = QImage(size, QImage::Format_RGB32);
++        d->shadow.fill(Qt::black);
++        d->dirty = QRect(QPoint(0, 0), size);
++        d->dirtyPackets.clear();
++        d->dirtyPacketBytes = 0;
++        d->dirtyPacketsComplete = false;
++    }
++    qsizetype bytes = 0;
++    for (const RawRect &r : rects) {
++        const qsizetype rowBytes = qsizetype(r.rect.width()) * 4;
++        for (int y = 0; y < r.rect.height(); ++y) {
++            memcpy(d->shadow.scanLine(r.rect.y() + y) + r.rect.x() * 4, r.pixels + y * rowBytes, rowBytes);
+         }
+-        d->dirty += r;
++        d->dirty += r.rect;
++        bytes += rowBytes * r.rect.height();
+     }
++    d->dirtyPackets.push_back(frame.data);
++    d->dirtyPacketBytes += bytes;
+     d->shadowChanged.notify_one();
+ }
+ 
+@@ -339,9 +383,13 @@ bool VideoStream::sendRawUpdate()
+         return false;
+     }
+ 
+-    // Take what changed and pack it, under the lock; send outside it.
++    // Take what changed under the lock and send it outside. Usually that is
++    // the packets that arrived since the last send, sent as they are; when
++    // they overlap a lot (the client fell behind and several merged), after
++    // a reset or a size change, the dirty region is packed from the shadow.
+     QSize size;
+-    std::vector<std::pair<QRect, QByteArray>> rects;
++    std::vector<RawRect> rects;
++    std::vector<QByteArray> packets; // keeps rects' pixels alive
+     {
+         std::lock_guard lock(d->shadowMutex);
+         if (d->shadow.isNull()) {
+@@ -350,23 +398,49 @@ bool VideoStream::sendRawUpdate()
+         size = d->shadow.size();
+         if (d->pendingReset) {
+             d->dirty = QRect(QPoint(0, 0), size);
++            d->dirtyPacketsComplete = false;
+         }
+         if (d->dirty.isEmpty()) {
+             return false;
+         }
+         QRegion region = d->dirty;
+-        d->dirty = QRegion();
+-        if (region.rectCount() > 32) {
+-            region = region.boundingRect();
+-        }
++        qsizetype regionBytes = 0;
+         for (const QRect &r : region) {
+-            QByteArray pixels(qsizetype(r.width()) * r.height() * 4, Qt::Uninitialized);
+-            char *out = pixels.data();
+-            for (int y = r.top(); y <= r.bottom(); ++y) {
+-                memcpy(out, d->shadow.constScanLine(y) + r.x() * 4, r.width() * 4);
+-                out += r.width() * 4;
++            regionBytes += qsizetype(r.width()) * r.height() * 4;
++        }
++        const bool sendPackets = d->dirtyPacketsComplete && !d->dirtyPackets.empty() && d->dirtyPacketBytes <= regionBytes * 3 / 2;
++        if (sendPackets) {
++            packets.swap(d->dirtyPackets);
++        }
++        d->dirty = QRegion();
++        d->dirtyPackets.clear();
++        d->dirtyPacketBytes = 0;
++        d->dirtyPacketsComplete = true;
++
++        if (sendPackets) {
++            std::vector<RawRect> packetRects;
++            QSize packetSize;
++            for (const QByteArray &packet : packets) {
++                if (parseRawPacket(packet, &packetSize, &packetRects)) {
++                    rects.insert(rects.end(), packetRects.begin(), packetRects.end());
++                }
++            }
++        } else {
++            if (region.rectCount() > 32) {
++                region = region.boundingRect();
++                regionBytes = qsizetype(region.boundingRect().width()) * region.boundingRect().height() * 4;
++            }
++            if (d->packBuffer.size() < regionBytes) {
++                d->packBuffer = QByteArray(regionBytes, Qt::Uninitialized);
++            }
++            char *out = d->packBuffer.data();
++            for (const QRect &r : region) {
++                rects.push_back({r, out});
++                for (int y = r.top(); y <= r.bottom(); ++y) {
++                    memcpy(out, d->shadow.constScanLine(y) + r.x() * 4, r.width() * 4);
++                    out += r.width() * 4;
++                }
+             }
+-            rects.emplace_back(r, std::move(pixels));
+         }
+     }
+ 
+@@ -394,7 +468,7 @@ bool VideoStream::sendRawUpdate()
+     endFramePdu.frameId = frameId;
+ 
+     d->gfxContext->StartFrame(d->gfxContext.get(), &startFramePdu);
+-    for (auto &[r, pixels] : rects) {
++    for (const auto &[r, pixels] : rects) {
+         RDPGFX_SURFACE_COMMAND surfaceCommand = {};
+         surfaceCommand.surfaceId = d->surface.id;
+         surfaceCommand.codecId = RDPGFX_CODECID_UNCOMPRESSED;
+@@ -403,12 +477,14 @@ bool VideoStream::sendRawUpdate()
+         surfaceCommand.top = r.top();
+         surfaceCommand.right = r.left() + r.width();
+         surfaceCommand.bottom = r.top() + r.height();
+-        surfaceCommand.data = reinterpret_cast<BYTE *>(pixels.data());
+-        surfaceCommand.length = pixels.size();
++        surfaceCommand.data = reinterpret_cast<BYTE *>(const_cast<char *>(pixels)); // only read
++        surfaceCommand.length = r.width() * r.height() * 4;
+         surfaceCommand.extra = nullptr;
+         d->gfxContext->SurfaceCommand(d->gfxContext.get(), &surfaceCommand);
+     }
+     d->gfxContext->EndFrame(d->gfxContext.get(), &endFramePdu);
++    d->session->channelDataQueued();
++
+     return true;
+ }
+ 

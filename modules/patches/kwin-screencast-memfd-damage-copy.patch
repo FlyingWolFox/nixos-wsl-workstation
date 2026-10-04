@@ -1,0 +1,79 @@
+KWin screencast: copy only what changed into memfd buffers.
+
+The asynchronous readback (kwin-screencast-memfd.patch) copied the whole
+frame from the PBO into the memfd every time, ~9 MB at 1920x1200 and ~20% of
+KWin's CPU with a client connected. A memfd keeps the frame it was last
+filled with, so only the damage since then (the damage journal at the
+buffer's age, plus this frame's) is copied; the full copy stays for large
+changes, mirrored images and buffers of unknown content. KWin 13-15% -> 11%
+of a vCPU with a 60 fps window (2026-10-04); pictures identical to the
+session's. Applies after kwin-screencast-memfd.patch.
+
+--- a/src/plugins/screencast/screencaststream.cpp
++++ b/src/plugins/screencast/screencaststream.cpp
+@@ -758,6 +758,9 @@
+     m_readback.damage = damage;
+     m_readback.contents = effectiveContents;
+     m_readback.mirror = invertNeeded && !invertNeededAndSupported;
++    // The memfd still holds the frame it was last filled with: only what
++    // changed since then needs copying from the PBO.
++    m_readback.copyRegion = m_damageJournal.accumulate(memfd->m_age, Region::infinite()) | damage;
+     bumpBufferAge(memfd);
+     m_damageJournal.add(damage);
+     // A copy of a few MB takes the GPU a few ms; poll from then on.
+@@ -794,18 +797,37 @@
+ 
+     glBindBuffer(GL_PIXEL_PACK_BUFFER, m_readback.pbo);
+     const auto src = static_cast<const uchar *>(glMapBufferRange(GL_PIXEL_PACK_BUFFER, 0, m_readback.pboSize, GL_MAP_READ_BIT));
+-    if (src && status != GL_WAIT_FAILED) {
++    const bool copied = src && status != GL_WAIT_FAILED;
++    if (copied) {
+         const int rowBytes = image->width() * 4;
+-        if (image->bytesPerLine() == rowBytes) {
+-            memcpy(image->bits(), src, size_t(rowBytes) * image->height());
++        const Rect bounds(QPoint(0, 0), image->size());
++        const Region region = m_readback.copyRegion & bounds;
++        qint64 area = 0;
++        for (const Rect &rect : region.rects()) {
++            area += qint64(rect.width()) * rect.height();
++        }
++        if (m_readback.mirror || area * 4 > qint64(bounds.width()) * bounds.height() * 3) {
++            if (image->bytesPerLine() == rowBytes) {
++                memcpy(image->bits(), src, size_t(rowBytes) * image->height());
++            } else {
++                for (int y = 0; y < image->height(); ++y) {
++                    memcpy(image->scanLine(y), src + size_t(y) * rowBytes, rowBytes);
++                }
++            }
++            if (m_readback.mirror) {
++                mirrorVertically(image->bits(), image->height(), image->bytesPerLine());
++            }
+         } else {
+-            for (int y = 0; y < image->height(); ++y) {
+-                memcpy(image->scanLine(y), src + size_t(y) * rowBytes, rowBytes);
++            // A full frame is ~9 MB at 1920x1200; usually little of it changed.
++            for (const Rect &rect : region.rects()) {
++                const size_t bytes = size_t(rect.width()) * 4;
++                for (int y = rect.top(); y < rect.top() + rect.height(); ++y) {
++                    memcpy(image->scanLine(y) + rect.left() * 4, src + size_t(y) * rowBytes + rect.left() * 4, bytes);
++                }
+             }
+         }
+-        if (m_readback.mirror) {
+-            mirrorVertically(image->bits(), image->height(), image->bytesPerLine());
+-        }
++    } else {
++        memfd->m_age = 0; // stale now: copy all of it next time
+     }
+     if (src) {
+         glUnmapBuffer(GL_PIXEL_PACK_BUFFER);
+--- a/src/plugins/screencast/screencaststream.h
++++ b/src/plugins/screencast/screencaststream.h
+@@ -161,6 +161,7 @@
+         void *fence = nullptr; // GLsync
+         pw_buffer *pwBuffer = nullptr;
+         Region damage;
++        Region copyRegion; // what the memfd lacks of this frame
+         Contents contents;
+         bool mirror = false;
+         QTimer timer;

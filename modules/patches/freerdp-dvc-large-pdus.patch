@@ -1,0 +1,39 @@
+FreeRDP server: dynamic channel data PDUs up to the client's VCChunkSize.
+
+WTSVirtualChannelWrite cut dynamic channel data into PDUs of at most 1600
+bytes, each one a separate static channel message. msrdc and mstsc announce
+16256-byte chunks; with PDUs of that size an uncompressed 1920x1200 frame is
+~570 PDUs instead of ~5800. Measured 2026-10-04 (krdp uncompressed GFX over
+hvsocket, full-screen motion): msrdc received 132-141 MB/s instead of
+58-65 MB/s at less of its own CPU (its decode thread had been pegged), and
+krdp's CPU per MB fell ~40%. mstsc (H.264 over TCP) also tested. Only krdp
+links this build.
+
+diff --git a/libfreerdp/core/server.c b/libfreerdp/core/server.c
+index f5a0655..2bb3790 100644
+--- a/libfreerdp/core/server.c
++++ b/libfreerdp/core/server.c
+@@ -1784,10 +1784,22 @@ BOOL WINAPI FreeRDP_WTSVirtualChannelWrite(HANDLE hChannelHandle, PCHAR Buffer,
+ 	{
+ 		first = TRUE;
+ 
++		/* Data PDUs as large as the client's static channel chunks
++		 * (VCChunkSize, up to 16256; msrdc and mstsc announce 16256) rather
++		 * than 1600 bytes, so a large message costs a tenth of the PDUs on
++		 * both sides. Clients announcing the default keep 1600. */
++		size_t maxPduSize = DVC_MAX_DATA_PDU_SIZE;
++		{
++			const UINT32 chunk = freerdp_settings_get_uint32(channel->vcm->client->context->settings,
++			                                                 FreeRDP_VCChunkSize);
++			if ((chunk > DVC_MAX_DATA_PDU_SIZE) && (chunk <= CHANNEL_CHUNK_MAX_LENGTH))
++				maxPduSize = chunk;
++		}
++
+ 		size_t Length = uLength;
+ 		while (Length > 0)
+ 		{
+-			s = Stream_New(nullptr, DVC_MAX_DATA_PDU_SIZE);
++			s = Stream_New(nullptr, maxPduSize);
+ 
+ 			if (!s)
+ 			{

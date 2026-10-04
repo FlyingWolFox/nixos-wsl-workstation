@@ -106,11 +106,28 @@
   ~59 fps with krdp at 34% vCPU / host 15% (H.264: 91% / 22%); full-screen
   motion ~45 fps at about H.264's cost. Productionised 2026-10-04: krdp
   listens on vsock 3390 itself, vsock clients get uncompressed, TCP clients
-  H.264; `plasma-rdp-connect` starts msrdc. Open: copy reduction (KWin copies
-  the full frame into the memfd although only the damage is used; kpipewire
-  packet -> QByteArray -> shadow -> per-rect buffer -> FreeRDP stream -> ZGFX
-  copy; buffers allocated per frame; FreeRDP could build the PDU once),
-  native-vsock test with msrdc;
+  H.264; `plasma-rdp-connect` starts msrdc. Copy reduction done 2026-10-04
+  (`krdp-vsock-fewer-copies.patch`, `kpipewire-raw-pooled-packets.patch`,
+  `freerdp-dvc-large-pdus.patch`, `kwin-screencast-memfd-damage-copy.patch`,
+  glibc tunables on the krdp unit; tools in ~/rdp-work/copies, README there):
+  full-screen motion krdp ~100% -> ~50% of a vCPU at 6-11 -> 20-24 frames/s
+  actually delivered; a small animation 18% -> 9%; KWin 13-15% -> 11%. Found
+  on the way: FreeRDP's channel queue was unbounded, so frames piled up when
+  msrdc was slower than the screen (earlier full-screen "45 fps" was the
+  queued rate); msrdc's single decode thread was the limit at ~60-100 MB/s
+  with 1600-byte PDUs, ~140-230 MB/s with 16256-byte ones. Open:
+  - Full-screen motion is client-bound (~20-24 fps at 9 MB/frame). Next
+    levers are fewer bytes: a lossless codec msrdc decodes cheaply (planar,
+    or real ZGFX compression), or the shared-memory presentation idea (5.).
+  - Left in krdp: FreeRDP's GFX server still copies each PDU into a fresh
+    stream and again for ZGFX segmentation (~8% of krdp), and the channel
+    write copies into 16 KB pieces; a FreeRDP patch could build the PDU once.
+  - Excess damage: in one long-running session every animation frame
+    reported the whole visible desktop as damaged (4-6 MB/frame for a 300x300
+    window; plasmashell was not committing, no KWin effects loaded; scale
+    100% vs 125% made no difference). Gone after a session restart. Watch for
+    it (`raw rect` debug lines in ~/rdp-work/copies' stats build) and find
+    which item repaints if it comes back.
 
   4. GPU encode, investigated 2026-10-04 (driver .9033, Mesa 26.1.8; tools,
   debug patch and notes in ~/rdp-work/vaapi): VA-API needs

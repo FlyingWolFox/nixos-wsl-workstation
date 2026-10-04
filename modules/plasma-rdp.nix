@@ -105,6 +105,8 @@ let
       # pacing from the end of each recording, a synchronous readback on the
       # main thread, repeated timestamps. See the patch header.
       ./patches/kwin-screencast-memfd.patch
+      # Copy only the damage since a memfd was last filled, not ~9 MB.
+      ./patches/kwin-screencast-memfd-damage-copy.patch
     ];
   });
   # Probe the Windows GPU once, then start KWin on it or on llvmpipe. The
@@ -146,9 +148,17 @@ in
                 ./patches/kpipewire-memfd-bgra.patch
                 # Raw changed rectangles for the uncompressed vsock path.
                 ./patches/kpipewire-raw-frames.patch
+                # ...handed on without a second copy or a fresh allocation.
+                ./patches/kpipewire-raw-pooled-packets.patch
               ];
             });
-            swap = map (d: if d == kprev.kpipewire then kpipewire else d);
+            # And its own FreeRDP: dynamic channel PDUs as large as the client
+            # allows (16256 instead of 1600 bytes for msrdc and mstsc).
+            freerdp = pkgs.freerdp.overrideAttrs (o: {
+              patches = (o.patches or [ ]) ++ [ ./patches/freerdp-dvc-large-pdus.patch ];
+            });
+            swap = map (d: if d == kprev.kpipewire then kpipewire
+              else if d == pkgs.freerdp then freerdp else d);
           in {
             buildInputs = swap (old.buildInputs or [ ]);
             propagatedBuildInputs = swap (old.propagatedBuildInputs or [ ]);
@@ -171,6 +181,9 @@ in
               # Local: clicks follow the monitor's live geometry, so any Plasma
               # scale on it works (was: offset for every scale but 100%).
               ./patches/krdp-pointer-live-geometry.patch
+              # Local: batched transport writes, flow control and fewer copies
+              # on the uncompressed path (see the patch header).
+              ./patches/krdp-vsock-fewer-copies.patch
             ];
           });
         }
@@ -432,6 +445,11 @@ in
       LIBVA_DRIVER_NAME = "dummy";
       LIBVA_DRIVERS_PATH = "/nonexistent";
       KPIPEWIRE_FORCE_ENCODER = "libx264";
+      # The uncompressed path moves frame-sized buffers (MBs) through FreeRDP,
+      # which allocates them fresh for every PDU; above glibc's mmap threshold
+      # each one was a new mapping, faulted in and zeroed by the kernel (~13%
+      # of krdp). Keep them on the heap: krdp CPU per MB -30% (2026-10-04).
+      GLIBC_TUNABLES = "glibc.malloc.mmap_threshold=134217728:glibc.malloc.trim_threshold=536870912";
     };
     serviceConfig = {
       Restart = "on-failure";

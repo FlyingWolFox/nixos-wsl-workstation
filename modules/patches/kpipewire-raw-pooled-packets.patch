@@ -1,0 +1,182 @@
+kpipewire: raw packets without the extra copy and allocation.
+
+RawVideoEncoder (kpipewire-raw-frames.patch) built each packet in an
+av_malloc'd AVPacket, which PipeWireEncodeProduce::processPacket then copied
+into a QByteArray: a second full copy of the changed pixels, about as costly
+as the copy out of the memfd, plus a multi-MB allocation per frame (fresh
+pages, faults, zeroing in the kernel). Packets are now written straight into
+QByteArrays from a small pool and handed on as they are
+(PipeWireProduce::processRawPacket); a pool entry is reused once the consumer
+has dropped it. The packet layout is unchanged. Applies after
+kpipewire-raw-frames.patch; see krdp-vsock-fewer-copies.patch for numbers.
+
+diff --git a/src/encoder.cpp b/src/encoder.cpp
+index b6d6e30..e1a7943 100644
+--- a/src/encoder.cpp
++++ b/src/encoder.cpp
+@@ -237,12 +237,24 @@ RawVideoEncoder::RawVideoEncoder(PipeWireProduce *produce)
+ {
+ }
+ 
+-RawVideoEncoder::~RawVideoEncoder()
++RawVideoEncoder::~RawVideoEncoder() = default;
++
++QByteArray *RawVideoEncoder::poolBuffer(qsizetype size)
+ {
+-    std::lock_guard lock(m_queueMutex);
+-    for (auto packet : m_queue) {
+-        av_packet_free(&packet);
++    // Detached: the consumer no longer holds it (a null array counts as shared).
++    for (QByteArray &buffer : m_buffers) {
++        if (buffer.isDetached() && buffer.capacity() >= size) {
++            buffer.resize(size);
++            return &buffer;
++        }
+     }
++    for (QByteArray &buffer : m_buffers) {
++        if (buffer.isNull() || buffer.isDetached()) {
++            buffer = QByteArray(size, Qt::Uninitialized);
++            return &buffer;
++        }
++    }
++    return nullptr;
+ }
+ 
+ bool RawVideoEncoder::initialize(const QSize &size)
+@@ -294,11 +306,13 @@ bool RawVideoEncoder::filterFrame(const PipeWireFrame &frame)
+     for (const QRect &r : region) {
+         bytes += 16 + size_t(r.width()) * r.height() * 4;
+     }
+-    auto data = static_cast<uint8_t *>(av_malloc(bytes + AV_INPUT_BUFFER_PADDING_SIZE));
+-    if (!data) {
+-        return false;
++    QByteArray oneOff;
++    QByteArray *buffer = poolBuffer(qsizetype(bytes));
++    if (!buffer) { // all pool entries still held by the consumer
++        oneOff = QByteArray(qsizetype(bytes), Qt::Uninitialized);
++        buffer = &oneOff;
+     }
+-    uint8_t *out = data;
++    uint8_t *out = reinterpret_cast<uint8_t *>(buffer->data());
+     auto put32 = [&out](uint32_t v) {
+         memcpy(out, &v, 4);
+         out += 4;
+@@ -324,21 +338,9 @@ bool RawVideoEncoder::filterFrame(const PipeWireFrame &frame)
+         }
+     }
+ 
+-    AVPacket *packet = av_packet_alloc();
+-    if (!packet || av_packet_from_data(packet, data, int(bytes)) < 0) {
+-        av_free(data);
+-        av_packet_free(&packet);
+-        return false;
+-    }
+-    if (full) {
+-        packet->flags |= AV_PKT_FLAG_KEY;
+-    }
+-    if (frame.presentationTimestamp) {
+-        packet->pts = m_produce->framePts(frame.presentationTimestamp);
+-    }
+     {
+         std::lock_guard lock(m_queueMutex);
+-        m_queue.push_back(packet);
++        m_queue.emplace_back(*buffer, full); // shares the data
+         m_filteredSinceEncode++;
+     }
+     return true;
+@@ -354,14 +356,13 @@ std::pair<int, int> RawVideoEncoder::encodeFrame(int)
+ 
+ int RawVideoEncoder::receivePacket()
+ {
+-    std::deque<AVPacket *> ready;
++    std::deque<std::pair<QByteArray, bool>> ready;
+     {
+         std::lock_guard lock(m_queueMutex);
+         ready.swap(m_queue);
+     }
+-    for (auto packet : ready) {
+-        m_produce->processPacket(packet);
+-        av_packet_free(&packet);
++    for (auto &[packet, key] : ready) {
++        m_produce->processRawPacket(packet, key);
+     }
+     return int(ready.size());
+ }
+diff --git a/src/encoder_p.h b/src/encoder_p.h
+index 4665b79..082e7d2 100644
+--- a/src/encoder_p.h
++++ b/src/encoder_p.h
+@@ -8,6 +8,7 @@
+ 
+ #pragma once
+ 
++#include <array>
+ #include <deque>
+ #include <mutex>
+ 
+@@ -194,12 +195,18 @@ protected:
+     }
+ 
+ private:
++    QByteArray *poolBuffer(qsizetype size);
++
+     QSize m_size;
+     QRegion m_pendingDamage;
+     bool m_needFull = true;
+     std::mutex m_queueMutex;
+-    std::deque<AVPacket *> m_queue;
++    std::deque<std::pair<QByteArray, bool>> m_queue; // packet, key frame
+     int m_filteredSinceEncode = 0;
++    // Packets are written into these and shared with the consumer; one is
++    // reused once the consumer has dropped its reference, so a frame costs
++    // no multi-MB allocation (fresh pages, faults, zeroing in the kernel).
++    std::array<QByteArray, 4> m_buffers;
+ };
+ 
+ /**
+diff --git a/src/pipewireencodedstream.cpp b/src/pipewireencodedstream.cpp
+index 72d9ee7..4bed5e4 100644
+--- a/src/pipewireencodedstream.cpp
++++ b/src/pipewireencodedstream.cpp
+@@ -60,6 +60,11 @@ void PipeWireEncodeProduce::processPacket(AVPacket *packet)
+     Q_EMIT newPacket(PipeWireEncodedStream::Packet(packet->flags & AV_PKT_FLAG_KEY, QByteArray(reinterpret_cast<char *>(packet->data), packet->size)));
+ }
+ 
++void PipeWireEncodeProduce::processRawPacket(const QByteArray &data, bool isKey)
++{
++    Q_EMIT newPacket(PipeWireEncodedStream::Packet(isKey, data));
++}
++
+ void PipeWireEncodeProduce::processFrame(const PipeWireFrame &frame)
+ {
+     if (m_size != m_stream->size()) {
+diff --git a/src/pipewireencodedstream_p.h b/src/pipewireencodedstream_p.h
+index 89c20e7..d7439a9 100644
+--- a/src/pipewireencodedstream_p.h
++++ b/src/pipewireencodedstream_p.h
+@@ -16,6 +16,7 @@ public:
+     PipeWireEncodeProduce(PipeWireBaseEncodedStream::Encoder encoder, uint nodeId, uint fd, const Fraction &framerate, PipeWireEncodedStream *stream);
+ 
+     void processPacket(AVPacket *packet) override;
++    void processRawPacket(const QByteArray &data, bool isKey) override;
+     void processFrame(const PipeWireFrame &frame) override;
+ 
+ Q_SIGNALS:
+diff --git a/src/pipewireproduce_p.h b/src/pipewireproduce_p.h
+index e9b75dd..9b4e419 100644
+--- a/src/pipewireproduce_p.h
++++ b/src/pipewireproduce_p.h
+@@ -73,6 +73,13 @@ public:
+     }
+ 
+     virtual void processPacket(AVPacket *packet) = 0;
++    /// Packets that are already a QByteArray (RawVideoEncoder): handed on
++    /// without the copy processPacket() makes.
++    virtual void processRawPacket(const QByteArray &data, bool isKey)
++    {
++        Q_UNUSED(data);
++        Q_UNUSED(isKey);
++    }
+     virtual bool setupFormat()
+     {
+         return true;
