@@ -75,9 +75,17 @@ let
   # video: hvsocket carries ~2.2 GB/s to a Windows process against ~124 MB/s
   # through WSL's localhost TCP relay, and krdp then only copies the changed
   # rectangles instead of encoding H.264 (krdp-vsock-uncompressed.patch:
-  # ~34% of a vCPU against ~91% for a 60 fps window).
+  # ~34% of a vCPU against ~91% for a 60 fps window). Clients in RemoteApp
+  # mode (plasma-rdp-connect's default) get shared memory instead, see
+  # sharedMemoryDir.
   rdpVsockPort = 3390;
   rdpVsockService = lib.toUpper (lib.fixedWidthString 8 "0" (lib.toHexString rdpVsockPort)) + "-FACB-11E6-BD58-64006A7986D3";
+  # WSL's `wslg` virtiofs device (DAX): files created here are Windows
+  # sections (WSL\<VM-ID>\wslg\{GUID}) that both sides map. WSLg's Weston
+  # uses it to show Linux windows without copying pixels through RDP; krdp
+  # does the same for the whole desktop (krdp-vsock-shared-window.patch,
+  # plasma-rdp-connect's default mode).
+  sharedMemoryDir = "/mnt/wslg-shm";
   user = config.wsl.defaultUser;
   # Mesa's d3d12 driver for applications. Off, and broken on this machine:
   # the first GPU write to a stencil buffer (clear or draw, D24S8 or D32F_S8)
@@ -156,6 +164,8 @@ in
             # allows (16256 instead of 1600 bytes for msrdc and mstsc).
             freerdp = pkgs.freerdp.overrideAttrs (o: {
               patches = (o.patches or [ ]) ++ [ ./patches/freerdp-dvc-large-pdus.patch ];
+              # Graphics redirection (shared-memory windows), off by default.
+              cmakeFlags = (o.cmakeFlags or [ ]) ++ [ "-DCHANNEL_GFXREDIR=ON" "-DCHANNEL_GFXREDIR_SERVER=ON" ];
             });
             swap = map (d: if d == kprev.kpipewire then kpipewire
               else if d == pkgs.freerdp then freerdp else d);
@@ -184,6 +194,9 @@ in
               # Local: batched transport writes, flow control and fewer copies
               # on the uncompressed path (see the patch header).
               ./patches/krdp-vsock-fewer-copies.patch
+              # Local: RemoteApp clients on vsock get the desktop as one
+              # window presented from shared memory, nothing encoded.
+              ./patches/krdp-vsock-shared-window.patch
             ];
           });
         }
@@ -384,6 +397,20 @@ in
   # 6.6 here, so it is not used. The password is generated on first start and
   # kept in ~/.local/state/krdp/password; it is visible in the process list,
   # which on a single-user WSL box is acceptable.
+  # Shared memory with Windows for krdp's RemoteApp mode (sharedMemoryDir).
+  # The host side lets any user create files there (mode 1777). nofail: on a
+  # WSL without the device, krdp just runs without that mode.
+  systemd.mounts = [
+    {
+      description = "WSL shared memory with Windows (wslg virtiofs, DAX)";
+      what = "wslg";
+      where = sharedMemoryDir;
+      type = "virtiofs";
+      options = "nofail";
+      wantedBy = [ "multi-user.target" ];
+    }
+  ];
+
   systemd.user.services.plasma-rdp-server = {
     description = "krdpserver streaming the Plasma session over RDP";
     wantedBy = [ "plasma-workspace.target" ];
@@ -395,6 +422,7 @@ in
       pkgs.jq
       pkgs.kdePackages.krdp
       pkgs.kdePackages.libkscreen # kscreen-doctor
+      pkgs.util-linux # mountpoint
     ];
     script = ''
       dir="''${XDG_STATE_HOME:-$HOME/.local/state}/krdp"
@@ -408,7 +436,9 @@ in
         (umask 077; openssl req -x509 -newkey rsa:2048 -nodes -days 3650 \
           -subj "/CN=nixos-wsl" -keyout "$dir/server.key" -out "$dir/server.crt")
       fi
-      krdpserver --plasma --virtual-monitor ${toString width}x${toString height}@1 \
+      shm=()
+      if mountpoint -q ${sharedMemoryDir}; then shm=(--shared-memory ${sharedMemoryDir}); fi
+      krdpserver --plasma --virtual-monitor ${toString width}x${toString height}@1 "''${shm[@]}" \
         --username ${user} --password "$(cat "$dir/password")" \
         --address 0.0.0.0 --port ${toString rdpPort} --vsock-port ${toString rdpVsockPort} \
         --certificate "$dir/server.crt" --certificate-key "$dir/server.key" &
@@ -493,7 +523,8 @@ in
         cat <<MSG
         Starting Plasma. Connect from Windows with:
 
-            plasma-rdp-connect   (msrdc over a Hyper-V socket, uncompressed; from
+            plasma-rdp-connect   (msrdc over a Hyper-V socket, shared memory, borderless
+                                  full screen; --desktop: uncompressed RDP window; from
                                   Windows: wsl.exe -d NixOS plasma-rdp-connect)
             mstsc /v:localhost:${toString rdpPort}   (TCP, H.264)
 
@@ -531,16 +562,27 @@ in
       '';
     })
     # Opens the session in msrdc over a Hyper-V socket (krdp's vsock port, see
-    # rdpVsockPort): uncompressed video, no TCP relay. Uses the msrdc that
-    # ships with WSL (WSLg starts it the same way, with /wslg); the VM ID
-    # changes on every boot and is read from WSLg's log. The .rdp file holds
-    # the krdp password as a DPAPI blob for the current Windows user, made by
-    # PowerShell (the password never appears on a command line). Windows asks
-    # once about the unsigned .rdp file ("don't ask again" sticks).
+    # rdpVsockPort), no TCP relay. Uses the msrdc that ships with WSL. Default:
+    # RemoteApp mode as WSLg starts it (/wslg /wslgsharedmemorypath:...):
+    # the desktop is one borderless full-screen window presented from shared
+    # memory (sharedMemoryDir), nothing encoded. --desktop: a normal RDP
+    # session window in full screen (uncompressed video), --windowed: the
+    # same in a window. The VM ID changes on every boot and is read from
+    # WSLg's log. The .rdp file holds the krdp password as a DPAPI blob for
+    # the current Windows user, made by PowerShell (the password never
+    # appears on a command line). Windows asks once about the unsigned .rdp
+    # file ("don't ask again" sticks).
     (pkgs.writeShellScriptBin "plasma-rdp-connect" ''
       set -eu
-      mode=fullscreen
-      [ "''${1:-}" = --windowed ] && mode=windowed
+      mode=remoteapp
+      case "''${1:-}" in
+        --desktop) mode=fullscreen ;;
+        --windowed) mode=windowed ;;
+      esac
+      if [ $mode = remoteapp ] && ! mountpoint -q ${sharedMemoryDir}; then
+        echo "plasma-rdp-connect: ${sharedMemoryDir} is not mounted, using --desktop" >&2
+        mode=fullscreen
+      fi
       state="$HOME/.local/state/krdp"
       [ -s "$state/password" ] || { echo "plasma-rdp-connect: no krdp password yet; start plasma-rdp first." >&2; exit 1; }
       vmid=$(grep -a -oE 'WSL2_VM_ID=[0-9A-Fa-f-]{36}' /mnt/wslg/weston.log 2>/dev/null | tail -1 | cut -d= -f2)
@@ -553,17 +595,22 @@ in
         blob=$(cd /mnt/c && KRDP_PW="$(cat "$state/password")" WSLENV=KRDP_PW "$powershell" -NoProfile -Command \
           '$s = ConvertTo-SecureString -String $env:KRDP_PW -AsPlainText -Force; ConvertFrom-SecureString $s' </dev/null | tr -d '\r\n')
         [ -n "$blob" ] || { echo "plasma-rdp-connect: could not encrypt the password with PowerShell" >&2; exit 1; }
-        if [ $mode = fullscreen ]; then screen="screen mode id:i:2"; else screen="screen mode id:i:1"; fi
+        case $mode in
+          remoteapp) extra=("remoteapplicationmode:i:1" "remoteapplicationprogram:s:plasma") ;;
+          fullscreen) extra=("screen mode id:i:2" "desktopwidth:i:${toString width}" "desktopheight:i:${toString height}" "smart sizing:i:1") ;;
+          windowed) extra=("screen mode id:i:1" "desktopwidth:i:${toString width}" "desktopheight:i:${toString height}" "smart sizing:i:1") ;;
+        esac
         (umask 077; printf '%s\r\n' "username:s:${user}" "password 51:b:$blob" \
           "hvsocketenabled:i:1" "enablecredsspsupport:i:1" "authentication level:i:0" \
-          "prompt for credentials:i:0" "$screen" "desktopwidth:i:${toString width}" \
-          "desktopheight:i:${toString height}" "smart sizing:i:1" "disableconnectionsharing:i:1" \
-          "audiomode:i:2" > "$rdp")
+          "prompt for credentials:i:0" "disableconnectionsharing:i:1" "audiomode:i:2" \
+          "''${extra[@]}" > "$rdp")
       fi
       winpath="\\\\wsl.localhost\\''${WSL_DISTRO_NAME:-NixOS}$(printf '%s' "$rdp" | tr / '\\')"
       cd /mnt/c
-      setsid "$msrdc" /wslg /v:"$vmid" /hvsocketserviceid:${rdpVsockService} "$winpath" </dev/null >/dev/null 2>&1 &
-      echo "plasma-rdp-connect: msrdc started (VM $vmid, service ${rdpVsockService})."
+      shm=()
+      [ $mode = remoteapp ] && shm=("/wslgsharedmemorypath:WSL\\$vmid\\wslg")
+      setsid "$msrdc" /wslg /v:"$vmid" /hvsocketserviceid:${rdpVsockService} "''${shm[@]}" "$winpath" </dev/null >/dev/null 2>&1 &
+      echo "plasma-rdp-connect: msrdc started ($mode, VM $vmid, service ${rdpVsockService})."
     '')
     # One application on the Windows GPU (mesaGpu: d3d12 for GL, dzn for
     # Vulkan), leaving the rest of the session on llvmpipe. Redundant stencil

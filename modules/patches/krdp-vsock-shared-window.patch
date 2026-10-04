@@ -1,0 +1,894 @@
+krdp: the desktop as a RemoteApp window presented from shared memory.
+
+For vsock clients that connect in RemoteApp mode (msrdc started as WSLg
+starts it: /wslg /wslgsharedmemorypath:WSL\<VM-ID>\wslg, .rdp with
+remoteapplicationmode) when krdpserver --shared-memory <dir> (or
+KRDP_SHARED_MEMORY) names the mount point of WSL's `wslg` virtiofs device.
+Files there are Windows sections (WSL\<VM-ID>\wslg\{GUID}) mapped by both
+sides at RAM speed. SharedWindow does what WSLg's Weston does: RAIL handshake
+(HiDef), the graphics redirection channel (gfxredir, FreeRDP built with
+CHANNEL_GFXREDIR), one borderless window over the RDP monitor (msrdc shows it
+like a game in borderless full screen), a pool on a shared section, one ARGB
+buffer (XRGB makes msrdc drop the connection on the first present). The raw
+path's changed rectangles are copied into the buffer (alpha forced opaque)
+and presented once msrdc acknowledged the previous present. No encoding,
+nothing of the picture through RDP, no decode in msrdc. Input, cursor and
+clipboard stay plain RDP; mouse coordinates arrive in window pixels.
+Alt+F4 on the window ends the connection; minimize/restore are mirrored.
+
+Measured 2026-10-04 against the uncompressed path (krdp-vsock-uncompressed,
+-fewer-copies): full-screen motion 40-49 fps instead of 15-17 (glxgears
+itself ~45 under Xwayland), krdp 23% instead of ~45% of a vCPU, host 16%
+instead of ~25%; a 300x300 animation 57-59 fps at 7%, present -> ack ~3 ms.
+Prototype and protocol notes: ~/rdp-work/shm (NOTES.md). Applies after
+krdp-vsock-fewer-copies.patch.
+
+diff --git a/server/main.cpp b/server/main.cpp
+index 3b20355..153ed42 100644
+--- a/server/main.cpp
++++ b/server/main.cpp
+@@ -44,6 +44,7 @@ int main(int argc, char **argv)
+         {u"certificate"_s, u"The TLS certificate file to use."_s, u"certificate"_s, u"server.crt"_s},
+         {u"certificate-key"_s, u"The TLS certificate key to use."_s, u"certificate-key"_s, u"server.key"_s},
+         {u"vsock-port"_s, u"Also listen on this AF_VSOCK port (Hyper-V/WSL hosts); such clients get uncompressed video."_s, u"vsock-port"_s},
++        {u"shared-memory"_s, u"Mount point of WSL's wslg virtiofs device: vsock clients in RemoteApp mode get the desktop from shared memory."_s, u"shared-memory"_s},
+         {u"monitor"_s, u"The index of the monitor to use when streaming."_s, u"monitor"_s, u"-1"_s},
+         {u"virtual-monitor"_s,
+          u"Creates a new virtual output to connect to (WIDTHxHEIGHT@SCALE, e.g. 1920x1080@1). Incompatible with --monitor."_s,
+@@ -92,6 +93,9 @@ int main(int argc, char **argv)
+     if (parser.isSet(u"vsock-port"_s)) {
+         server.setVsockPort(parser.value(u"vsock-port"_s).toUInt());
+     }
++    if (parser.isSet(u"shared-memory"_s)) {
++        server.setSharedMemoryPath(parser.value(u"shared-memory"_s));
++    }
+ 
+     server.setTlsCertificate(certificate);
+     server.setTlsCertificateKey(certificateKey);
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 68def57..e9ccb58 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -31,6 +31,8 @@ target_sources(KRdp PRIVATE
+     PortalSession.h
+     VideoStream.cpp
+     VideoStream.h
++    SharedWindow.cpp
++    SharedWindow.h
+     Cursor.cpp
+     Cursor.h
+     NetworkDetection.cpp
+diff --git a/src/RdpConnection.cpp b/src/RdpConnection.cpp
+index b4de798..0777140 100644
+--- a/src/RdpConnection.cpp
++++ b/src/RdpConnection.cpp
+@@ -37,6 +37,7 @@
+ #include "NetworkDetection.h"
+ #include "PeerContext_p.h"
+ #include "Server.h"
++#include "SharedWindow.h"
+ #include "VideoStream.h"
+ 
+ #include <KUser>
+@@ -260,6 +261,8 @@ public:
+ 
+     std::unique_ptr<InputHandler> inputHandler;
+     std::unique_ptr<VideoStream> videoStream;
++    std::unique_ptr<SharedWindow> sharedWindow;
++    bool sharedWindowStarted = false;
+     std::unique_ptr<Cursor> cursor;
+     std::unique_ptr<NetworkDetection> networkDetection;
+     std::unique_ptr<Clipboard> clipboard;
+@@ -291,6 +294,9 @@ RdpConnection::RdpConnection(Server *server, qintptr socketHandle)
+     }
+ 
+     d->inputHandler = std::make_unique<InputHandler>(this);
++    if (d->vsock && !server->sharedMemoryPath().isEmpty()) {
++        d->sharedWindow = std::make_unique<SharedWindow>(this, server->sharedMemoryPath());
++    }
+     d->videoStream = std::make_unique<VideoStream>(this);
+     connect(d->videoStream.get(), &VideoStream::closed, this, [this]() {
+         if (d->state == State::Running || d->state == State::Streaming) {
+@@ -365,6 +371,18 @@ bool RdpConnection::isVsock() const
+     return d->vsock;
+ }
+ 
++bool RdpConnection::isRemoteApp() const
++{
++    // RemoteApplicationMode reflects the client's INFO_RAIL flag once its
++    // info packet arrived.
++    return d->sharedWindow && d->peer && freerdp_settings_get_bool(d->peer->context->settings, FreeRDP_RemoteApplicationMode);
++}
++
++SharedWindow *RdpConnection::sharedWindow() const
++{
++    return d->sharedWindow.get();
++}
++
+ void RdpConnection::channelDataQueued()
+ {
+     std::lock_guard lock(d->channelMutex);
+@@ -489,6 +507,14 @@ void RdpConnection::initialize()
+     freerdp_settings_set_bool(settings, FreeRDP_RemoteFxCodec, false);
+     freerdp_settings_set_bool(settings, FreeRDP_NSCodec, false);
+     freerdp_settings_set_bool(settings, FreeRDP_FrameMarkerCommandEnabled, true);
++
++    if (d->sharedWindow) {
++        // RemoteApp (RAIL) with HiDef, as WSLg's server offers it; the client
++        // chooses it (remoteapplicationmode in its .rdp file).
++        freerdp_settings_set_uint32(settings,
++                                    FreeRDP_RemoteApplicationSupportLevel,
++                                    RAIL_LEVEL_SUPPORTED | RAIL_LEVEL_SHELL_INTEGRATION_SUPPORTED | RAIL_LEVEL_HANDSHAKE_EX_SUPPORTED);
++    }
+     freerdp_settings_set_bool(settings, FreeRDP_SurfaceFrameMarkerEnabled, true);
+ 
+     d->peer->Capabilities = peerCapabilities;
+@@ -543,6 +569,13 @@ void RdpConnection::run(std::stop_token stopToken)
+             auto state = WTSVirtualChannelManagerGetDrdynvcState(context->virtualChannelManager);
+             // Dynamic channels can only be set up properly once the dynamic channel channel is properly setup.
+             if (state == DRDYNVC_STATE_READY) {
++                if (isRemoteApp() && !d->sharedWindowStarted) {
++                    d->sharedWindowStarted = true;
++                    if (!d->sharedWindow->initialize()) {
++                        qCWarning(KRDP) << "RemoteApp: could not start the shared window";
++                        break;
++                    }
++                }
+                 if (d->videoStream->initialize()) {
+                     d->videoStream->setEnabled(true);
+                     setState(State::Streaming);
+@@ -612,7 +645,8 @@ bool RdpConnection::onCapabilities()
+         freerdp_settings_set_uint32(settings, FreeRDP_ColorDepth, 32);
+     }
+ 
+-    if (!freerdp_settings_get_bool(settings, FreeRDP_DesktopResize)) {
++    // A RemoteApp client is never resized: the desktop is a window on it.
++    if (!isRemoteApp() && !freerdp_settings_get_bool(settings, FreeRDP_DesktopResize)) {
+         qCWarning(KRDP) << "Client doesn't support resizing, aborting";
+         return false;
+     }
+@@ -669,6 +703,9 @@ bool RdpConnection::onClose()
+ {
+     d->clipboard->close();
+     d->videoStream->close();
++    if (d->sharedWindow) {
++        d->sharedWindow->close();
++    }
+     setState(State::Closed);
+     return true;
+ }
+diff --git a/src/RdpConnection.h b/src/RdpConnection.h
+index 2422da9..ed2a048 100644
+--- a/src/RdpConnection.h
++++ b/src/RdpConnection.h
+@@ -20,6 +20,7 @@ namespace KRdp
+ class InputHandler;
+ class Server;
+ class VideoStream;
++class SharedWindow;
+ class Cursor;
+ class NetworkDetection;
+ class Clipboard;
+@@ -107,6 +108,13 @@ public:
+      */
+     bool isVsock() const;
+ 
++    /**
++     * The client connected in RemoteApp mode and shared memory is available:
++     * video goes through sharedWindow() instead of GFX surfaces.
++     */
++    bool isRemoteApp() const;
++    SharedWindow *sharedWindow() const;
++
+     /**
+      * Flow control for senders that queue data on dynamic channels faster
+      * than the client takes it (the uncompressed video path): FreeRDP's
+@@ -124,6 +132,7 @@ private:
+     friend BOOL suppressOutput(rdpContext *, uint8_t, const RECTANGLE_16 *);
+ 
+     friend class Cursor;
++    friend class SharedWindow;
+     friend class VideoStream;
+     friend class NetworkDetection;
+     friend class Clipboard;
+diff --git a/src/Server.cpp b/src/Server.cpp
+index 4d8d61d..f05146f 100644
+--- a/src/Server.cpp
++++ b/src/Server.cpp
+@@ -34,6 +34,9 @@ public:
+     QHostAddress address = QHostAddress::LocalHost;
+     quint16 port = 3389;
+     quint32 vsockPort = 0;
++    // --shared-memory, or KRDP_SHARED_MEMORY for builds loaded into another
++    // krdpserver executable.
++    QString sharedMemoryPath = qEnvironmentVariable("KRDP_SHARED_MEMORY");
+     int vsockFd = -1;
+     std::unique_ptr<QSocketNotifier> vsockNotifier;
+ 
+@@ -235,4 +238,14 @@ void Server::setVsockPort(quint32 port)
+     d->vsockPort = port;
+ }
+ 
++QString Server::sharedMemoryPath() const
++{
++    return d->sharedMemoryPath;
++}
++
++void Server::setSharedMemoryPath(const QString &path)
++{
++    d->sharedMemoryPath = path;
++}
++
+ #include "moc_Server.cpp"
+diff --git a/src/Server.h b/src/Server.h
+index 97dc2b2..2711b19 100644
+--- a/src/Server.h
++++ b/src/Server.h
+@@ -84,6 +84,15 @@ public:
+     quint32 vsockPort() const;
+     void setVsockPort(quint32 port);
+ 
++    /**
++     * Where WSL's `wslg` virtiofs device (shared memory with Windows) is
++     * mounted; empty: not available. With it, vsock clients that connect in
++     * RemoteApp mode (msrdc as WSLg starts it) get the desktop as one window
++     * presented straight from shared memory (see SharedWindow).
++     */
++    QString sharedMemoryPath() const;
++    void setSharedMemoryPath(const QString &path);
++
+     /**
+      * The list of users allowed to log in to the server.
+      *
+diff --git a/src/SharedWindow.cpp b/src/SharedWindow.cpp
+new file mode 100644
+index 0000000..bff863a
+--- /dev/null
++++ b/src/SharedWindow.cpp
+@@ -0,0 +1,484 @@
++// SPDX-FileCopyrightText: 2026 krdp WSL patches
++//
++// SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
++
++#include "SharedWindow.h"
++
++#include <atomic>
++#include <condition_variable>
++#include <cstring>
++#include <mutex>
++
++#include <fcntl.h>
++#include <sys/mman.h>
++#include <unistd.h>
++
++#include <QFile>
++#include <QMetaObject>
++#include <QUuid>
++
++#include <freerdp/freerdp.h>
++#include <freerdp/peer.h>
++#include <freerdp/server/gfxredir.h>
++#include <freerdp/server/rail.h>
++#include <freerdp/window.h>
++
++#include "PeerContext_p.h"
++#include "RdpConnection.h"
++
++#include "krdp_logging.h"
++
++namespace KRdp
++{
++
++namespace
++{
++// As WSLg's Weston: a borderless popup, which msrdc shows like a game in
++// borderless full screen (over the taskbar, without the connection bar).
++constexpr uint32_t FullscreenStyle = WS_POPUP | WS_VISIBLE | WS_CLIPSIBLINGS | WS_GROUP | WS_TABSTOP;
++constexpr uint32_t DesktopWindowId = 0xFFFFFFFF;
++constexpr uint32_t WindowId = 1;
++// RAIL_SYSCOMMAND_ORDER commands
++constexpr uint16_t ScMinimize = 0xF020;
++constexpr uint16_t ScRestore = 0xF120;
++constexpr uint16_t ScClose = 0xF060;
++}
++
++class KRDP_NO_EXPORT SharedWindow::Private
++{
++public:
++    RdpConnection *session = nullptr;
++    QString path;
++    RailServerContext *rail = nullptr;
++    GfxRedirServerContext *redir = nullptr;
++    std::atomic_bool handshake = false;
++    std::atomic_bool redirReady = false;
++
++    std::mutex ackMutex;
++    std::condition_variable acked;
++    uint64_t presentId = 0;
++    uint64_t ackedId = 0;
++
++    // The shared buffer (one section per size).
++    QSize size;
++    int fd = -1;
++    uchar *pixels = nullptr;
++    size_t length = 0;
++    uint64_t poolId = 0;
++    uint64_t bufferId = 0;
++    bool windowCreated = false;
++    std::atomic_bool minimized = false;
++
++    // Debug statistics, logged every 5 s.
++    std::chrono::steady_clock::time_point presentTime;
++    std::chrono::steady_clock::time_point statsStart = std::chrono::steady_clock::now();
++    int statsPresents = 0;
++    int statsAcks = 0;
++    double statsLatency = 0;
++    double statsLatencyMax = 0;
++    qint64 statsBytes = 0;
++
++    bool allocate(const QSize &newSize);
++    void release();
++    void sendWindow(bool create);
++};
++
++static SharedWindow::Private *privateOf(RailServerContext *context)
++{
++    return static_cast<SharedWindow::Private *>(context->custom);
++}
++
++static UINT railClientHandshake(RailServerContext *context, const RAIL_HANDSHAKE_ORDER *handshake)
++{
++    qCDebug(KRDP) << "RemoteApp: client handshake, build" << handshake->buildNumber;
++    privateOf(context)->handshake = true;
++    return CHANNEL_RC_OK;
++}
++
++static UINT railClientStatus(RailServerContext *, const RAIL_CLIENT_STATUS_ORDER *status)
++{
++    qCDebug(KRDP) << "RemoteApp: client status" << Qt::hex << status->flags;
++    return CHANNEL_RC_OK;
++}
++
++static UINT railClientExec(RailServerContext *context, const RAIL_EXEC_ORDER *exec)
++{
++    // msrdc launches a "program" (remoteapplicationprogram in the .rdp file);
++    // there is only the desktop, so every launch succeeds.
++    RAIL_EXEC_RESULT_ORDER result = {};
++    WCHAR name[] = {'p', 'l', 'a', 's', 'm', 'a', 0};
++    result.flags = exec->flags;
++    result.execResult = RAIL_EXEC_S_OK;
++    result.exeOrFile.length = sizeof(name) - sizeof(WCHAR);
++    result.exeOrFile.string = name;
++    return context->ServerExecResult(context, &result);
++}
++
++static UINT railClientSysparam(RailServerContext *, const RAIL_SYSPARAM_ORDER *)
++{
++    return CHANNEL_RC_OK;
++}
++
++static UINT railClientActivate(RailServerContext *, const RAIL_ACTIVATE_ORDER *)
++{
++    return CHANNEL_RC_OK;
++}
++
++static UINT railClientSyscommand(RailServerContext *context, const RAIL_SYSCOMMAND_ORDER *command)
++{
++    auto d = privateOf(context);
++    switch (command->command) {
++    case ScMinimize:
++        d->minimized = true;
++        d->sendWindow(false);
++        break;
++    case ScRestore:
++        d->minimized = false;
++        d->sendWindow(false);
++        break;
++    case ScClose:
++        // Alt+F4 on the window: end the connection, as closing mstsc would.
++        QMetaObject::invokeMethod(d->session, [session = d->session]() {
++            session->close();
++        }, Qt::QueuedConnection);
++        break;
++    default:
++        break;
++    }
++    return CHANNEL_RC_OK;
++}
++
++static UINT redirCapsAdvertise(GfxRedirServerContext *context, const GFXREDIR_CAPS_ADVERTISE_PDU *advertise)
++{
++    auto d = static_cast<SharedWindow::Private *>(context->custom);
++    const auto *current = reinterpret_cast<const GFXREDIR_CAPS_HEADER *>(advertise->caps);
++    const GFXREDIR_CAPS_HEADER *best = nullptr;
++    uint32_t left = advertise->length;
++    while (left >= sizeof(GFXREDIR_CAPS_HEADER) && current->length >= sizeof(GFXREDIR_CAPS_HEADER) && current->length <= left) {
++        if (current->signature == GFXREDIR_CAPS_SIGNATURE && current->version >= GFXREDIR_CAPS_VERSION2_0
++            && (!best || current->version >= best->version)) {
++            best = current;
++        }
++        left -= current->length;
++        current = reinterpret_cast<const GFXREDIR_CAPS_HEADER *>(reinterpret_cast<const BYTE *>(current) + current->length);
++    }
++    if (!best) {
++        qCWarning(KRDP) << "RemoteApp: client offers no usable graphics redirection version";
++        return CHANNEL_RC_OK;
++    }
++    GFXREDIR_CAPS_CONFIRM_PDU confirm = {};
++    confirm.version = best->version;
++    confirm.length = best->length;
++    confirm.capsData = reinterpret_cast<const BYTE *>(best + 1);
++    const UINT rc = context->GraphicsRedirectionCapsConfirm(context, &confirm);
++    qCDebug(KRDP) << "RemoteApp: graphics redirection version" << Qt::hex << best->version;
++    d->redirReady = rc == CHANNEL_RC_OK;
++    return rc;
++}
++
++static UINT redirLegacyCaps(GfxRedirServerContext *, const GFXREDIR_LEGACY_CAPS_PDU *)
++{
++    return CHANNEL_RC_OK;
++}
++
++static UINT redirPresentAck(GfxRedirServerContext *context, const GFXREDIR_PRESENT_BUFFER_ACK_PDU *ack)
++{
++    auto d = static_cast<SharedWindow::Private *>(context->custom);
++    {
++        std::lock_guard lock(d->ackMutex);
++        d->ackedId = ack->presentId;
++        const double latency = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - d->presentTime).count();
++        d->statsAcks++;
++        d->statsLatency += latency;
++        d->statsLatencyMax = std::max(d->statsLatencyMax, latency);
++    }
++    d->acked.notify_all();
++    return CHANNEL_RC_OK;
++}
++
++SharedWindow::SharedWindow(RdpConnection *session, const QString &sharedMemoryPath)
++    : d(std::make_unique<Private>())
++{
++    d->session = session;
++    d->path = sharedMemoryPath;
++}
++
++SharedWindow::~SharedWindow()
++{
++    close();
++}
++
++bool SharedWindow::initialize()
++{
++    auto context = reinterpret_cast<PeerContext *>(d->session->rdpPeerContext());
++
++    d->rail = rail_server_context_new(context->virtualChannelManager);
++    if (!d->rail) {
++        return false;
++    }
++    d->rail->custom = d.get();
++    d->rail->rdpcontext = d->session->rdpPeerContext();
++    d->rail->ClientHandshake = railClientHandshake;
++    d->rail->ClientClientStatus = railClientStatus;
++    d->rail->ClientExec = railClientExec;
++    d->rail->ClientSysparam = railClientSysparam;
++    d->rail->ClientActivate = railClientActivate;
++    d->rail->ClientSyscommand = railClientSyscommand;
++    if (d->rail->Start(d->rail) != CHANNEL_RC_OK) {
++        qCWarning(KRDP) << "RemoteApp: could not start the RAIL channel";
++        return false;
++    }
++    RAIL_HANDSHAKE_EX_ORDER handshake = {};
++    handshake.railHandshakeFlags = TS_RAIL_ORDER_HANDSHAKEEX_FLAGS_HIDEF;
++    if (d->rail->ServerHandshakeEx(d->rail, &handshake) != CHANNEL_RC_OK) {
++        return false;
++    }
++
++    d->redir = gfxredir_server_context_new(context->virtualChannelManager);
++    if (!d->redir) {
++        return false;
++    }
++    d->redir->custom = d.get();
++    d->redir->rdpcontext = d->session->rdpPeerContext();
++    d->redir->GraphicsRedirectionCapsAdvertise = redirCapsAdvertise;
++    d->redir->GraphicsRedirectionLegacyCaps = redirLegacyCaps;
++    d->redir->PresentBufferAck = redirPresentAck;
++    if (d->redir->Open(d->redir) != CHANNEL_RC_OK) {
++        qCWarning(KRDP) << "RemoteApp: could not open the graphics redirection channel";
++        return false;
++    }
++    return true;
++}
++
++bool SharedWindow::ready() const
++{
++    return d->handshake && d->redirReady;
++}
++
++bool SharedWindow::waitPresented(std::chrono::milliseconds timeout)
++{
++    std::unique_lock lock(d->ackMutex);
++    return d->acked.wait_for(lock, timeout, [this] {
++        return d->ackedId == d->presentId;
++    });
++}
++
++bool SharedWindow::Private::allocate(const QSize &newSize)
++{
++    release();
++
++    const QString name = QUuid::createUuid().toString(QUuid::WithBraces).toUpper();
++    const QString file = path + QLatin1Char('/') + name;
++    const size_t stride = size_t(newSize.width()) * 4;
++    const size_t pageSize = sysconf(_SC_PAGESIZE);
++    const size_t bytes = (stride * newSize.height() + pageSize - 1) & ~(pageSize - 1);
++
++    // As Weston: create exclusively, fallocate (ftruncate is refused by the
++    // host), map shared. The section lives while the file is open.
++    fd = open(QFile::encodeName(file).constData(), O_CREAT | O_RDWR | O_EXCL | O_CLOEXEC, 0600);
++    if (fd < 0 || fallocate(fd, 0, 0, bytes) != 0) {
++        qCWarning(KRDP) << "RemoteApp: cannot create shared buffer" << file << strerror(errno);
++        release();
++        return false;
++    }
++    pixels = static_cast<uchar *>(mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0));
++    if (pixels == MAP_FAILED) {
++        pixels = nullptr;
++        release();
++        return false;
++    }
++    length = bytes;
++    size = newSize;
++
++    std::vector<unsigned short> section(name.size() + 1, 0);
++    for (int i = 0; i < name.size(); ++i) {
++        section[i] = name.at(i).unicode();
++    }
++    GFXREDIR_OPEN_POOL_PDU pool = {};
++    pool.poolId = ++poolId;
++    pool.poolSize = bytes;
++    pool.sectionNameLength = section.size(); // including the terminator
++    pool.sectionName = section.data();
++    if (redir->OpenPool(redir, &pool) != CHANNEL_RC_OK) {
++        release();
++        return false;
++    }
++
++    GFXREDIR_CREATE_BUFFER_PDU buffer = {};
++    buffer.poolId = poolId;
++    buffer.bufferId = ++bufferId;
++    buffer.offset = 0;
++    buffer.stride = stride;
++    buffer.width = newSize.width();
++    buffer.height = newSize.height();
++    // msrdc drops the connection ("internal error 0x4000002") on the first
++    // present of an XRGB buffer; ARGB with the alpha forced opaque works.
++    buffer.format = GFXREDIR_BUFFER_PIXEL_FORMAT_ARGB_8888;
++    if (redir->CreateBuffer(redir, &buffer) != CHANNEL_RC_OK) {
++        release();
++        return false;
++    }
++    qCDebug(KRDP) << "RemoteApp: shared buffer" << name << newSize;
++    return true;
++}
++
++void SharedWindow::Private::release()
++{
++    if (redir && bufferId && pixels) {
++        GFXREDIR_DESTROY_BUFFER_PDU buffer = {};
++        buffer.bufferId = bufferId;
++        (void)redir->DestroyBuffer(redir, &buffer);
++        GFXREDIR_CLOSE_POOL_PDU pool = {};
++        pool.poolId = poolId;
++        (void)redir->ClosePool(redir, &pool);
++    }
++    if (pixels) {
++        munmap(pixels, length);
++        pixels = nullptr;
++    }
++    if (fd >= 0) {
++        ::close(fd);
++        fd = -1;
++    }
++    length = 0;
++    size = QSize();
++}
++
++void SharedWindow::Private::sendWindow(bool create)
++{
++    rdpUpdate *update = session->rdpPeerContext()->update;
++    WINDOW_ORDER_INFO info = {};
++    WINDOW_STATE_ORDER state = {};
++    RECTANGLE_16 rect = {0, 0, uint16_t(size.width()), uint16_t(size.height())};
++    WCHAR title[] = {'P', 'l', 'a', 's', 'm', 'a', 0};
++
++    info.windowId = WindowId;
++    info.fieldFlags = WINDOW_ORDER_TYPE_WINDOW | WINDOW_ORDER_FIELD_SHOW;
++    state.showState = minimized ? WINDOW_SHOW_MINIMIZED : WINDOW_SHOW;
++    if (create) {
++        info.fieldFlags |= WINDOW_ORDER_STATE_NEW | WINDOW_ORDER_FIELD_STYLE | WINDOW_ORDER_FIELD_OWNER | WINDOW_ORDER_FIELD_TASKBAR_BUTTON
++            | WINDOW_ORDER_FIELD_TITLE;
++        state.style = FullscreenStyle;
++        state.extendedStyle = WS_EX_LAYERED;
++        state.ownerWindowId = DesktopWindowId;
++        state.TaskbarButton = 0;
++        state.titleInfo.length = sizeof(title) - sizeof(WCHAR);
++        state.titleInfo.string = title;
++    }
++    info.fieldFlags |= WINDOW_ORDER_FIELD_CLIENT_AREA_OFFSET | WINDOW_ORDER_FIELD_CLIENT_AREA_SIZE | WINDOW_ORDER_FIELD_WND_OFFSET
++        | WINDOW_ORDER_FIELD_WND_CLIENT_DELTA | WINDOW_ORDER_FIELD_WND_SIZE | WINDOW_ORDER_FIELD_WND_RECTS | WINDOW_ORDER_FIELD_VIS_OFFSET
++        | WINDOW_ORDER_FIELD_VISIBILITY;
++    state.clientAreaWidth = size.width();
++    state.clientAreaHeight = size.height();
++    state.windowWidth = size.width();
++    state.windowHeight = size.height();
++    state.numWindowRects = 1;
++    state.windowRects = &rect;
++    state.numVisibilityRects = 1;
++    state.visibilityRects = &rect;
++
++    update->BeginPaint(update->context);
++    if (create) {
++        update->window->WindowCreate(update->context, &info, &state);
++    } else {
++        update->window->WindowUpdate(update->context, &info, &state);
++    }
++    update->EndPaint(update->context);
++}
++
++bool SharedWindow::present(const QSize &size, const std::vector<Rect> &rects)
++{
++    if (!ready() || size.isEmpty()) {
++        return false;
++    }
++
++    QRect dirty;
++    if (size != d->size) {
++        if (!d->allocate(size)) {
++            return false;
++        }
++        d->sendWindow(!d->windowCreated);
++        d->windowCreated = true;
++        // A new buffer starts empty: whatever is not in rects stays black
++        // until it changes, so the caller sends a full frame on size changes.
++        dirty = QRect(QPoint(0, 0), size);
++    }
++
++    // BGRX in, ARGB (the same bytes with A = 0xff) out.
++    const size_t stride = size_t(size.width()) * 4;
++    for (const Rect &r : rects) {
++        const QRect clipped = r.rect & QRect(QPoint(0, 0), size);
++        if (clipped != r.rect) {
++            continue;
++        }
++        for (int y = 0; y < r.rect.height(); ++y) {
++            const auto *src = reinterpret_cast<const uint32_t *>(r.pixels + size_t(y) * r.rect.width() * 4);
++            auto *dst = reinterpret_cast<uint32_t *>(d->pixels + size_t(r.rect.y() + y) * stride + size_t(r.rect.x()) * 4);
++            for (int x = 0; x < r.rect.width(); ++x) {
++                dst[x] = src[x] | 0xff000000u;
++            }
++        }
++        dirty |= r.rect;
++    }
++    if (dirty.isEmpty()) {
++        return false;
++    }
++
++    GFXREDIR_PRESENT_BUFFER_PDU present = {};
++    RECTANGLE_32 dirtyRect = {uint32_t(dirty.x()), uint32_t(dirty.y()), uint32_t(dirty.width()), uint32_t(dirty.height())};
++    RECTANGLE_32 opaque = {0, 0, uint32_t(size.width()), uint32_t(size.height())};
++    {
++        std::lock_guard lock(d->ackMutex);
++        present.presentId = ++d->presentId;
++        d->presentTime = std::chrono::steady_clock::now();
++        d->statsPresents++;
++        for (const Rect &r : rects) {
++            d->statsBytes += qint64(r.rect.width()) * r.rect.height() * 4;
++        }
++        const auto now = d->presentTime;
++        if (now - d->statsStart >= std::chrono::seconds(5)) {
++            const double secs = std::chrono::duration<double>(now - d->statsStart).count();
++            qCDebug(KRDP) << "RemoteApp: presents/s" << d->statsPresents / secs << "acks/s" << d->statsAcks / secs << "MB/s"
++                          << d->statsBytes / secs / 1e6 << "ack ms avg" << (d->statsAcks ? d->statsLatency / d->statsAcks : 0) << "max"
++                          << d->statsLatencyMax;
++            d->statsStart = now;
++            d->statsPresents = d->statsAcks = 0;
++            d->statsLatency = d->statsLatencyMax = 0;
++            d->statsBytes = 0;
++        }
++    }
++    present.timestamp = 0; // no A/V sync on the client
++    present.windowId = WindowId;
++    present.bufferId = d->bufferId;
++    present.orientation = 0;
++    present.targetWidth = size.width();
++    present.targetHeight = size.height();
++    present.dirtyRect = dirtyRect;
++    present.numOpaqueRects = 1;
++    present.opaqueRects = &opaque;
++    if (d->redir->PresentBuffer(d->redir, &present) != CHANNEL_RC_OK) {
++        std::lock_guard lock(d->ackMutex);
++        d->ackedId = d->presentId; // nothing in flight
++        return false;
++    }
++    return true;
++}
++
++void SharedWindow::close()
++{
++    if (d->redir) {
++        d->release();
++        (void)d->redir->Close(d->redir);
++        gfxredir_server_context_free(d->redir);
++        d->redir = nullptr;
++    }
++    if (d->rail) {
++        d->rail->Stop(d->rail);
++        rail_server_context_free(d->rail);
++        d->rail = nullptr;
++    }
++    d->handshake = false;
++    d->redirReady = false;
++}
++
++}
+diff --git a/src/SharedWindow.h b/src/SharedWindow.h
+new file mode 100644
+index 0000000..e229081
+--- /dev/null
++++ b/src/SharedWindow.h
+@@ -0,0 +1,79 @@
++// SPDX-FileCopyrightText: 2026 krdp WSL patches
++//
++// SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
++
++#pragma once
++
++#include <chrono>
++#include <memory>
++#include <vector>
++
++#include <QRect>
++#include <QSize>
++#include <QString>
++
++#include "krdp_export.h"
++
++namespace KRdp
++{
++
++class RdpConnection;
++
++/**
++ * The desktop as one RemoteApp (RAIL) window whose pixels live in memory
++ * shared with the client: WSL's `wslg` virtiofs device (DAX) gives files that
++ * Windows opens as sections (WSL\<VM-ID>\wslg\{GUID}), and the graphics
++ * redirection channel (gfxredir) tells msrdc to present a window straight
++ * from such a buffer, as WSLg does for Linux apps. No encoding, no copy of
++ * the pixels through RDP, no decode in the client.
++ *
++ * Used for clients that connect in RemoteApp mode (msrdc started like WSLg
++ * starts it, see plasma-rdp-connect) when Server::sharedMemoryPath() is set.
++ * Sequence: RAIL handshake, gfxredir caps, then on the first present the
++ * window (borderless, covering the RDP monitor), a pool on a shared section
++ * and a buffer in it. Each present copies the changed rectangles into the
++ * buffer and waits for the client's acknowledgement of the previous one, so
++ * the client never reads a buffer while it is written.
++ */
++class KRDP_NO_EXPORT SharedWindow
++{
++public:
++    struct Rect {
++        QRect rect;
++        const char *pixels; // rect.height() rows of rect.width() * 4 bytes, BGRX
++    };
++
++    /// \p sharedMemoryPath: where the `wslg` virtiofs device is mounted.
++    SharedWindow(RdpConnection *session, const QString &sharedMemoryPath);
++    ~SharedWindow();
++
++    /**
++     * Start the RAIL and gfxredir channels. Call once the dynamic virtual
++     * channel is ready, for RemoteApp connections only.
++     */
++    bool initialize();
++
++    /// Handshakes done, present() can be used.
++    bool ready() const;
++
++    /**
++     * Wait (up to timeout) until the client has acknowledged the previous
++     * present. Returns false on timeout.
++     */
++    bool waitPresented(std::chrono::milliseconds timeout);
++
++    /**
++     * Copy the rectangles into the shared buffer (frame size \p size) and
++     * present them. Returns false if nothing was presented.
++     */
++    bool present(const QSize &size, const std::vector<Rect> &rects);
++
++    void close();
++
++    class Private; // opaque; public for the FreeRDP callbacks
++
++private:
++    std::unique_ptr<Private> d;
++};
++
++}
+diff --git a/src/VideoStream.cpp b/src/VideoStream.cpp
+index a86ffcb..0ab2072 100644
+--- a/src/VideoStream.cpp
++++ b/src/VideoStream.cpp
+@@ -24,6 +24,7 @@
+ #include "NetworkDetection.h"
+ #include "PeerContext_p.h"
+ #include "RdpConnection.h"
++#include "SharedWindow.h"
+ 
+ #include "krdp_logging.h"
+ 
+@@ -149,6 +150,7 @@ public:
+     qsizetype dirtyPacketBytes = 0;
+     bool dirtyPacketsComplete = true;
+     QByteArray packBuffer; // submission thread only
++    QSize sharedSize; // size of the last frame presented through the SharedWindow
+     std::condition_variable shadowChanged;
+     std::chrono::steady_clock::time_point lastRawSend;
+     QQueue<FrameRateEstimate> frameRateEstimates;
+@@ -210,7 +212,7 @@ bool VideoStream::initialize()
+             // Don't dequeue frames until the GFX channel is ready.
+             // This preserves the I-frame (keyframe) in the queue until
+             // CapsAdvertise has completed and we can actually send it.
+-            if (!d->gfxContext || !d->capsConfirmed) {
++            if (!d->gfxContext || !d->capsConfirmed || (d->session->isRemoteApp() && !d->session->sharedWindow()->ready())) {
+                 std::this_thread::sleep_for(std::chrono::milliseconds(16));
+                 continue;
+             }
+@@ -230,7 +232,13 @@ bool VideoStream::initialize()
+                 // frames pile up in the queue (latency and memory grow) when
+                 // the client is slower than the screen. Changes meanwhile
+                 // merge in the shadow image.
+-                d->session->waitChannelDataSent(std::chrono::milliseconds(200));
++                // RemoteApp: the client reads the shared buffer until it
++                // acknowledges the present; write it only after that.
++                if (d->session->isRemoteApp()) {
++                    d->session->sharedWindow()->waitPresented(std::chrono::milliseconds(200));
++                } else {
++                    d->session->waitChannelDataSent(std::chrono::milliseconds(200));
++                }
+                 const auto interval = std::chrono::microseconds(1000000 / std::max(1, d->requestedFrameRate.load()));
+                 const auto next = d->lastRawSend + interval;
+                 if (std::chrono::steady_clock::now() < next) {
+@@ -396,7 +404,8 @@ bool VideoStream::sendRawUpdate()
+             return false;
+         }
+         size = d->shadow.size();
+-        if (d->pendingReset) {
++        // A new shared buffer (first frame, size change) starts empty.
++        if (d->pendingReset || (d->session->isRemoteApp() && size != d->sharedSize)) {
+             d->dirty = QRect(QPoint(0, 0), size);
+             d->dirtyPacketsComplete = false;
+         }
+@@ -444,6 +453,22 @@ bool VideoStream::sendRawUpdate()
+         }
+     }
+ 
++    if (d->session->isRemoteApp()) {
++        // No GFX surface: the desktop is a window presented from shared memory.
++        d->pendingReset = false;
++        std::vector<SharedWindow::Rect> shared;
++        shared.reserve(rects.size());
++        for (const auto &[r, pixels] : rects) {
++            shared.push_back({r, pixels});
++        }
++        if (!d->session->sharedWindow()->present(size, shared)) {
++            return false;
++        }
++        d->sharedSize = size;
++        d->encodedFrames++;
++        return true;
++    }
++
+     if (d->pendingReset) {
+         d->pendingReset = false;
+         performReset(size);

@@ -124,7 +124,15 @@
     msrdc's RAIL + gfxredir route (as WSLg does; ~/rdp-work/shm/proto):
     full-frame 1920x1200 at 50-57 fps, msrdc 18% of one core, host 8%
     (uncompressed RDP: 15-24 fps, decode thread pegged, host ~25%). Being
-    integrated into krdp (RAIL session, the desktop as one window). Lossless codecs, checked 2026-10-04: all decode
+    integrated into krdp (RAIL session, the desktop as one window):
+    krdp-vsock-shared-window.patch, plasma-rdp-connect's default since
+    2026-10-04. Full-screen motion 40-49 fps (glxgears' own limit) at krdp
+    23% / host 16%; small animation 57-59 fps at 7%. To check in use: Meta
+    key and Alt+Tab (go to Windows in RemoteApp mode?), cursor shapes,
+    clipboard, minimize/restore from the taskbar, Windows display scaling
+    other than 100%, sleep/resume, msrdc reconnect. Possible next: KWin
+    writing straight into the shared buffer (skip krdp's copy), two
+    buffers to write while msrdc reads. Lossless codecs, checked 2026-10-04: all decode
     on the CPU in msrdc (hardware only for H.264/AV1). FreeRDP encodes only
     Planar (ClearCodec and ZGFX compression are stubs); Planar tested
     (~/rdp-work/copies/patches/krdp-planar-experiment.patch): huge ratio on
