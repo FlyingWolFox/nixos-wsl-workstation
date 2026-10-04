@@ -63,6 +63,22 @@
   Measuring CPU: guest % varies 2x between identical runs (vCPUs land on P
   or E cores, no PMU in the VM): compare A/B runs interleaved, per frame.
   KWin still paints the scene twice per frame (output plus screencast).
+- **VA-API proxy to Windows (idea, 2026-10-04).** Since d3d12 video is broken
+  on this machine (see GPU encode in the RDP plan), forward VA-API to Windows
+  instead: a libva backend driver in Linux (template: nvidia-vaapi-driver)
+  talking over hvsocket to a Windows service that decodes with D3D11
+  video/DXVA (the mature path of Intel's Windows driver) and encodes with
+  QuickSync (oneVPL) or the Media Foundation encoders. VA passes parsed
+  picture/slice parameters that map nearly 1:1 to DXVA structures
+  (reference: ffmpeg's dxva2_*.c, Mesa's d3d12 video). Decoded frames back to
+  Linux: 186 MB/s at 1080p60 fits hvsocket (2.2 GB/s); better, the
+  section-backed `wslg` virtiofs device (DAX) could share frame memory
+  directly, the same plumbing as the encoder-free RDP path. mpv/ffmpeg
+  (vaapi-copy) would work; Firefox/Chromium want dmabuf export + EGL import,
+  and this kernel has no udmabuf or dma-heap (only vgem buffers): open
+  question. QSV only through what VA can express. Estimate: weeks for an
+  H.264/HEVC decode prototype. Do after the uncompressed RDP path (shares
+  the hvsocket/shared-memory work).
 - **RDP plan (agreed 2026-10-03).** CPU matters as much as fps:
   1. screencast rate (done, above); 2. kpipewire's copies (done 2026-10-04,
   `kpipewire-memfd-bgra.patch`: krdp CPU per frame -29%; x264 itself is only
