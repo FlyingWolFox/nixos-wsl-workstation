@@ -1,0 +1,333 @@
+KWin screencast: deliver every compositor frame on memfd streams.
+
+With a memfd (shm) stream, as on Mesa d3d12 where dmabufs cannot be shared,
+only ~31 of 60 frames/s reached krdp. Three causes, measured with KWin's
+per-frame CSV and counters in kpipewire (2026-10-03):
+
+- Pacing: m_lastSent was stamped after rendering and reading the frame back,
+  so the next frame looked early, was delayed, and the frames after it were
+  merged into it. Now stamped when recording starts.
+- Readback: every frame allocated a new texture, rendered into it and read it
+  back synchronously with glGetTexImage, blocking the main thread on the GPU
+  so the output itself missed vblanks. Now a persistent texture and an
+  asynchronous PBO readback with a fence; the buffer is queued from a short
+  timer once the fence has signalled (the next record() completes it first).
+- Timestamps: the header pts was the output's last presentation time, which
+  repeats for frames recorded on either side of a vblank; consumers drop
+  frames whose pts does not advance. Now the time recording started.
+
+Result with a 60 fps client at 1536x960: ~57 frames/s encoded, the output
+at a clean 60 Hz.
+
+diff -ruN a/src/plugins/screencast/screencaststream.cpp b/src/plugins/screencast/screencaststream.cpp
+--- a/src/plugins/screencast/screencaststream.cpp
++++ b/src/plugins/screencast/screencaststream.cpp
+@@ -23,6 +23,7 @@
+ #include "scene/workspacescene.h"
+ #include "screencastbuffer.h"
+ #include "screencastsource.h"
++#include "screencastutils.h"
+ #include "utils/drm_format_helper.h"
+ 
+ #include <KLocalizedString>
+@@ -317,6 +318,9 @@
+     }
+ 
+     m_dequeuedBuffers.removeOne(pwBuffer);
++    if (m_readback.pwBuffer == pwBuffer) {
++        dropReadback();
++    }
+ }
+ 
+ ScreenCastStream::ScreenCastStream(ScreenCastSource *source, std::shared_ptr<PipeWireCore> pwCore, QObject *parent)
+@@ -329,6 +333,10 @@
+         scheduleRecord(Content::Video);
+     });
+     connect(source, &ScreenCastSource::closed, this, &ScreenCastStream::close);
++    m_readback.timer.setSingleShot(true);
++    connect(&m_readback.timer, &QTimer::timeout, this, [this] {
++        finishReadback(false);
++    });
+ 
+     m_pwStreamEvents.version = PW_VERSION_STREAM_EVENTS;
+     m_pwStreamEvents.add_buffer = [](void *data, struct pw_buffer *buffer) {
+@@ -358,6 +366,17 @@
+ ScreenCastStream::~ScreenCastStream()
+ {
+     m_closed = true;
++    dropReadback();
++    if (m_readback.texture || m_readback.pbo) {
++        if (EglBackend *backend = qobject_cast<EglBackend *>(Compositor::self()->backend())) {
++            backend->openglContext()->makeCurrent();
++            if (m_readback.pbo) {
++                glDeleteBuffers(1, &m_readback.pbo);
++            }
++            m_readback.framebuffer.reset();
++            m_readback.texture.reset();
++        }
++    }
+ 
+     if (m_pwStream) {
+         pw_stream_destroy(m_pwStream);
+@@ -469,6 +488,7 @@
+ 
+     m_closed = true;
+     m_pendingFrame.stop();
++    dropReadback();
+ 
+     disconnect(m_cursor.changedConnection);
+     m_cursor.changedConnection = {};
+@@ -574,10 +594,18 @@
+         return;
+     }
+ 
++    // Frames must not overtake each other: complete the previous one first.
++    finishReadback(true);
++
+     struct pw_buffer *pwBuffer = dequeueBuffer();
+     if (!pwBuffer) {
+         return;
+     }
++    // Pace by when recording starts: rendering and (for memfd buffers) the
++    // readback below take several ms, and stamping the end made the next
++    // compositor frame look early, so it was delayed and the frames after it
++    // were merged into it (about 38 of 60 fps reached the consumer).
++    m_lastSent = std::chrono::steady_clock::now();
+ 
+     struct spa_buffer *spa_buffer = pwBuffer->buffer;
+     struct spa_data *spa_data = spa_buffer->datas;
+@@ -610,6 +638,9 @@
+     Region damage;
+     if (effectiveContents & Content::Video) {
+         if (auto memfd = dynamic_cast<MemFdScreenCastBuffer *>(buffer)) {
++            if (startReadback(pwBuffer, effectiveContents)) {
++                return; // queued by finishReadback()
++            }
+             damage = m_source->render(memfd->view.image(), m_damageJournal.accumulate(memfd->m_age, Region::infinite()));
+             bumpBufferAge(memfd);
+         } else if (auto dmabuf = dynamic_cast<DmaBufScreenCastBuffer *>(buffer)) {
+@@ -649,6 +680,14 @@
+         }
+     }
+ 
++    queueRecordedBuffer(pwBuffer, damage, effectiveContents);
++}
++
++void ScreenCastStream::queueRecordedBuffer(pw_buffer *pwBuffer, const Region &damage, Contents effectiveContents)
++{
++    struct spa_buffer *spa_buffer = pwBuffer->buffer;
++    struct spa_data *spa_data = spa_buffer->datas;
++
+     addDamage(spa_buffer, damage);
+     addHeader(spa_buffer);
+ 
+@@ -660,11 +699,138 @@
+     }
+ 
+     pw_stream_queue_buffer(m_pwStream, pwBuffer);
+-    m_lastSent = std::chrono::steady_clock::now();
+ 
+     resize(m_source->textureSize());
+ }
+ 
++bool ScreenCastStream::startReadback(pw_buffer *pwBuffer, Contents effectiveContents)
++{
++    auto memfd = static_cast<MemFdScreenCastBuffer *>(static_cast<ScreenCastBuffer *>(pwBuffer->user_data));
++    QImage *image = memfd->view.image();
++    const QSize size = image->size();
++    const GLenum glType = closestGLType(image->format());
++    const auto context = EglContext::currentContext();
++    if (!context || glType == 0 || size != m_source->textureSize()) {
++        return false;
++    }
++
++    if (!m_readback.texture || m_readback.texture->size() != size) {
++        m_readback.framebuffer.reset();
++        m_readback.texture = GLTexture::allocate(GL_RGBA8, size);
++        if (!m_readback.texture) {
++            return false;
++        }
++        m_readback.framebuffer = std::make_unique<GLFramebuffer>(m_readback.texture.get());
++    }
++    const qsizetype bytes = qsizetype(size.width()) * size.height() * 4;
++    if (!m_readback.pbo) {
++        glGenBuffers(1, &m_readback.pbo);
++    }
++    glBindBuffer(GL_PIXEL_PACK_BUFFER, m_readback.pbo);
++    if (m_readback.pboSize != bytes) {
++        glBufferData(GL_PIXEL_PACK_BUFFER, bytes, nullptr, GL_STREAM_READ);
++        m_readback.pboSize = bytes;
++    }
++
++    // The texture keeps its previous contents, but the source tracks repaints
++    // per render target only for its own layer: repaint everything, as the
++    // synchronous path did.
++    const Region damage = m_source->render(m_readback.framebuffer.get(), Region::infinite());
++
++    // Same orientation handling as doGrabTexture().
++    const bool invertNeeded = context->isOpenGLES() ^ (m_readback.texture->contentTransform() != OutputTransform::FlipY);
++    const bool invertNeededAndSupported = invertNeeded && context->supportsPackInvert();
++    GLFramebuffer::pushFramebuffer(m_readback.framebuffer.get());
++    if (invertNeededAndSupported) {
++        glPixelStorei(GL_PACK_INVERT_MESA, GL_TRUE);
++    }
++    glPixelStorei(GL_PACK_ALIGNMENT, 4);
++    glReadPixels(0, 0, size.width(), size.height(), glType, GL_UNSIGNED_BYTE, nullptr);
++    if (invertNeededAndSupported) {
++        glPixelStorei(GL_PACK_INVERT_MESA, GL_FALSE);
++    }
++    GLFramebuffer::popFramebuffer();
++    glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
++    m_readback.fence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
++    glFlush();
++
++    m_readback.pwBuffer = pwBuffer;
++    m_readback.damage = damage;
++    m_readback.contents = effectiveContents;
++    m_readback.mirror = invertNeeded && !invertNeededAndSupported;
++    bumpBufferAge(memfd);
++    m_damageJournal.add(damage);
++    // A copy of a few MB takes the GPU a few ms; poll from then on.
++    m_readback.timer.start(2);
++    return true;
++}
++
++void ScreenCastStream::finishReadback(bool wait)
++{
++    if (!m_readback.pwBuffer) {
++        return;
++    }
++    EglBackend *backend = qobject_cast<EglBackend *>(Compositor::self()->backend());
++    if (!backend) {
++        dropReadback();
++        return;
++    }
++    backend->openglContext()->makeCurrent();
++
++    auto fence = static_cast<GLsync>(m_readback.fence);
++    const GLenum status = glClientWaitSync(fence, wait ? GL_SYNC_FLUSH_COMMANDS_BIT : 0, wait ? 1000000000 : 0);
++    if (status == GL_TIMEOUT_EXPIRED && !wait) {
++        m_readback.timer.start(1);
++        return;
++    }
++    m_readback.timer.stop();
++    glDeleteSync(fence);
++    m_readback.fence = nullptr;
++
++    pw_buffer *pwBuffer = m_readback.pwBuffer;
++    m_readback.pwBuffer = nullptr;
++    auto memfd = static_cast<MemFdScreenCastBuffer *>(static_cast<ScreenCastBuffer *>(pwBuffer->user_data));
++    QImage *image = memfd->view.image();
++
++    glBindBuffer(GL_PIXEL_PACK_BUFFER, m_readback.pbo);
++    const auto src = static_cast<const uchar *>(glMapBufferRange(GL_PIXEL_PACK_BUFFER, 0, m_readback.pboSize, GL_MAP_READ_BIT));
++    if (src && status != GL_WAIT_FAILED) {
++        const int rowBytes = image->width() * 4;
++        if (image->bytesPerLine() == rowBytes) {
++            memcpy(image->bits(), src, size_t(rowBytes) * image->height());
++        } else {
++            for (int y = 0; y < image->height(); ++y) {
++                memcpy(image->scanLine(y), src + size_t(y) * rowBytes, rowBytes);
++            }
++        }
++        if (m_readback.mirror) {
++            mirrorVertically(image->bits(), image->height(), image->bytesPerLine());
++        }
++    }
++    if (src) {
++        glUnmapBuffer(GL_PIXEL_PACK_BUFFER);
++    }
++    glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
++
++    if (m_closed || !m_pwStream) {
++        return;
++    }
++    queueRecordedBuffer(pwBuffer, src ? m_readback.damage : Region::infinite(), src ? m_readback.contents : Contents(Content::None));
++}
++
++void ScreenCastStream::dropReadback()
++{
++    m_readback.timer.stop();
++    if (m_readback.fence) {
++        if (EglBackend *backend = qobject_cast<EglBackend *>(Compositor::self()->backend())) {
++            backend->openglContext()->makeCurrent();
++            glDeleteSync(static_cast<GLsync>(m_readback.fence));
++        }
++        m_readback.fence = nullptr;
++    }
++    m_readback.pwBuffer = nullptr;
++}
++
+ void ScreenCastStream::bumpBufferAge(ScreenCastBuffer *renderedBuffer)
+ {
+     for (ScreenCastBuffer *buffer : std::as_const(m_allBuffers)) {
+@@ -695,7 +861,12 @@
+         spaHeader->flags = 0;
+         spaHeader->dts_offset = 0;
+         spaHeader->seq = m_sequential++;
+-        spaHeader->pts = m_source->clock().count();
++        // When this frame's recording started (CLOCK_MONOTONIC, like the
++        // render loop). The output's last presentation time repeated for
++        // frames recorded on either side of a vblank, and consumers drop
++        // frames whose pts does not advance (kpipewire did, ~11 per second).
++        spaHeader->pts = m_lastSent ? std::chrono::duration_cast<std::chrono::nanoseconds>(m_lastSent->time_since_epoch()).count()
++                                    : m_source->clock().count();
+     }
+ }
+ 
+diff -ruN a/src/plugins/screencast/screencaststream.h b/src/plugins/screencast/screencaststream.h
+--- a/src/plugins/screencast/screencaststream.h
++++ b/src/plugins/screencast/screencaststream.h
+@@ -8,6 +8,7 @@
+ 
+ #pragma once
+ 
++#include "core/region.h"
+ #include "utils/damagejournal.h"
+ #include "wayland/screencast_v1.h"
+ 
+@@ -27,6 +28,8 @@
+ {
+ 
+ class Cursor;
++class GLFramebuffer;
++class GLTexture;
+ class PipeWireCore;
+ class Region;
+ class ScreenCastBuffer;
+@@ -99,6 +102,10 @@
+                          const QList<uint64_t> &modifiers, quint32 modifiersFlags);
+     pw_buffer *dequeueBuffer();
+     void record(Contents contents);
++    void queueRecordedBuffer(pw_buffer *pwBuffer, const Region &damage, Contents effectiveContents);
++    bool startReadback(pw_buffer *pwBuffer, Contents effectiveContents);
++    void finishReadback(bool wait);
++    void dropReadback();
+     void bumpBufferAge(ScreenCastBuffer *renderedBuffer);
+ 
+     std::optional<ScreenCastDmaBufTextureParams> testCreateDmaBuf(const QSize &size, quint32 format, const QList<uint64_t> &modifiers);
+@@ -140,6 +147,24 @@
+ 
+     QList<ScreenCastBuffer *> m_allBuffers;
+     DamageJournal m_damageJournal;
++
++    // memfd streams: the scene is rendered into a persistent texture and read
++    // back asynchronously through a pixel buffer object; the frame is queued
++    // once the fence has signalled (finishReadback), so the compositor's main
++    // thread never waits for the GPU.
++    struct
++    {
++        std::unique_ptr<GLTexture> texture;
++        std::unique_ptr<GLFramebuffer> framebuffer;
++        uint pbo = 0;
++        qsizetype pboSize = 0;
++        void *fence = nullptr; // GLsync
++        pw_buffer *pwBuffer = nullptr;
++        Region damage;
++        Contents contents;
++        bool mirror = false;
++        QTimer timer;
++    } m_readback;
+ };
+ 
+ } // namespace KWin

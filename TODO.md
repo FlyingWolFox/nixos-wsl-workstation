@@ -14,7 +14,10 @@
   memfd upload path. The CPU pipeline (BGRA -> rgbSwapped -> swscale ->
   x264 veryfast) is at ~30 fps with the GPU compositing; ffmpeg alone does
   the same conversion at 250-340 fps and x264 at ~80 fps, so there is
-  headroom in kpipewire itself before hardware encode is needed.
+  headroom in kpipewire itself before hardware encode is needed. kpipewire's
+  VA-API encoder only takes dmabufs (encoder.cpp filterFrame); Mesa's d3d12
+  encoder reports failures as 0-byte segments without an error (debug build
+  shows the reason); Mesa main has two likely fixes (!42990, !43042).
 - **Applications on the GPU (`gpuApps`).** Status 2026-10-03 (details, patches
   and logs on branch `gpu-apps-experiments`, `experiments/gpu-apps/`):
   stencil writes remove the device (Intel bug, also on driver .9033); skipping
@@ -51,14 +54,23 @@
   `d3d12-atomic-state-mask.patch` (needs a portable atomic); optional Mesa MR
   for the stencil-clear skip; microsoft/wslg issue (`wslg-weston-crash-draft.md`,
   logs in `wslg-crash/`).
-- **Screencast delivers half the compositor rate.** With a 60 fps client
-  KWin runs at a clean 60 Hz (per-frame CSV) but the encoder receives ~32
-  frames/s, whether krdp asks for 60 or 120 (tried: removing krdp's 0.5
-  saturation factor, no change, patch dropped). Something in KWin's
-  `ScreenCastStream` pacing or buffer hand-off skips every other frame;
-  `KWIN_LOG_PERFORMANCE_DATA=1` plus the kpipewire frame statistics are the
-  tools. Related: KWin still paints the scene twice per frame (output plus
-  screencast); cheap on the GPU (2-5 ms).
+- ~~**Screencast delivers half the compositor rate.**~~ Fixed 2026-10-03:
+  31 -> ~57 encoded fps with a 60 fps client (KWin output a clean 60 Hz).
+  Causes: kpipewire dropped frames 16 ms apart (whole-ms pts against 16.67 ms;
+  `kpipewire-frame-time-tolerance.patch`, krdp only); KWin paced from the end
+  of each recording, read back synchronously on its main thread (missing
+  vblanks) and repeated pts across vblanks (`kwin-screencast-memfd.patch`).
+  KWin still paints the scene twice per frame (output plus screencast).
+- **RDP plan (agreed 2026-10-03).** CPU matters as much as fps:
+  1. screencast rate (done, above); 2. trim kpipewire's copies (RGBA QImage
+  copy, swscale); 3. hvsocket transport (msrdc over vsock, `wslg_desktop.rdp`
+  shows a non-RAIL session over hvsocket works; socat bridge first) and a
+  vsock bandwidth test (decides whether uncompressed frames are viable);
+  4. GPU encode (Mesa d3d12 VA-API reports failed encodes as 0-byte buffers;
+  try Mesa main, kpipewire needs a shm upload path); 5. presentation without
+  encoding (shared memory via WSL's section-backed virtiofs device, Windows-side
+  viewer). xrdp rejected (X11 only, llvmpipe, still CPU x264). Note: krdp's
+  x264 is already ultrafast + zerolatency, not veryfast.
 - **RDP is now the bottleneck (2026-10-03 comparison).** A live Kubuntu in a
   Hyper-V VM (llvmpipe, VMConnect basic session: the Windows host
   captures the synthetic framebuffer and encodes, transport over the VM bus)
@@ -90,3 +102,11 @@
   have no DRM and `systemd-binfmt` fails there; the vendor's support tool failed to
   start/update on Windows after the GPU crashes (reboot the PC if Windows
   acts up after a freeze).
+
+## Windows bridge (WINDOWS-BRIDGE.md)
+
+- Design written 2026-10-03: restart warning and preshutdown save, toast
+  forwarding, Windows windows raised over mstsc, SSO by routing logins to the
+  Windows browsers, S0ix resume handling, vmmem throttling/affinity. Nothing
+  built; prototypes wait until the RDP CPU measurements are done. Start with
+  the experiments list at the end of the file.

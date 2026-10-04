@@ -1,0 +1,18 @@
+diff -ruN a/src/pipewireproduce.cpp b/src/pipewireproduce.cpp
+--- a/src/pipewireproduce.cpp
++++ b/src/pipewireproduce.cpp
+@@ -316,8 +316,13 @@
+         return;
+     }
+ 
++    // pts are whole milliseconds: at 60 fps frames arrive 16 or 17 ms apart,
++    // and comparing against the exact 16.67 ms frame time dropped every frame
++    // that came 16 ms after the last one (half the frames with any jitter).
++    // The source is already limited to maxFramerate; only drop frames that
++    // come clearly too early.
+     auto frameTime = 1000.0 / (m_maxFramerate.numerator / m_maxFramerate.denominator);
+-    if ((pts - m_previousPts) < frameTime) {
++    if ((pts - m_previousPts) < frameTime * 0.75) {
+         return;
+     }
+ 

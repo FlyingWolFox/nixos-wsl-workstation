@@ -89,7 +89,13 @@ let
   # separate package rather than an overlay on kdePackages.kwin, so nothing
   # else in Plasma is rebuilt; only kwin_wayland runs from it.
   kwinGpu = pkgs.kdePackages.kwin.overrideAttrs (old: {
-    patches = (old.patches or [ ]) ++ [ ./patches/kwin-virtual-texture-layer.patch ];
+    patches = (old.patches or [ ]) ++ [
+      ./patches/kwin-virtual-texture-layer.patch
+      # memfd screencasts (all we have on d3d12) delivered ~31 of 60 frames:
+      # pacing from the end of each recording, a synchronous readback on the
+      # main thread, repeated timestamps. See the patch header.
+      ./patches/kwin-screencast-memfd.patch
+    ];
   });
   # Probe the Windows GPU once, then start KWin on it or on llvmpipe. The
   # probe is eglinfo on Mesa's surfaceless platform with the d3d12 driver,
@@ -116,7 +122,18 @@ in
     (_final: prev: {
       kdePackages = prev.kdePackages.overrideScope (
         _kfinal: kprev: {
-          krdp = kprev.krdp.overrideAttrs (old: {
+          # krdp alone gets a patched kpipewire (swapped in its inputs, so the
+          # rest of Plasma keeps the shared library): frame timestamps are
+          # whole milliseconds, and frames 16 ms apart were dropped as too
+          # early for a 16.67 ms frame time.
+          krdp = kprev.krdp.overrideAttrs (old: let
+            kpipewire = kprev.kpipewire.overrideAttrs (o: {
+              patches = (o.patches or [ ]) ++ [ ./patches/kpipewire-frame-time-tolerance.patch ];
+            });
+            swap = map (d: if d == kprev.kpipewire then kpipewire else d);
+          in {
+            buildInputs = swap (old.buildInputs or [ ]);
+            propagatedBuildInputs = swap (old.propagatedBuildInputs or [ ]);
             patches = (old.patches or [ ]) ++ [
               ./patches/krdp-fakeinput-authenticate.patch
               ./patches/krdp-plasma-pointer-position.patch
