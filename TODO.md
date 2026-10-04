@@ -84,9 +84,20 @@
   are viable over hvsocket only. Next: krdp listening on AF_VSOCK itself, a
   launcher for msrdc (VM ID changes per boot), and the uncompressed/planar
   GFX codec over hvsocket;
-  4. GPU encode (Mesa d3d12 VA-API reports failed encodes as 0-byte buffers;
-  try Mesa main, kpipewire needs a shm upload path; nixpkgs FreeRDP is built
-  with WITH_VAAPI_H264_ENCODING, its own encoder is another route); 5. presentation without
+  4. GPU encode, investigated 2026-10-04 (driver .9033, Mesa 26.1.8; tools,
+  debug patch and notes in ~/rdp-work/vaapi): VA-API needs
+  `GALLIUM_DRIVER=d3d12` to initialise on the vgem node. Three separate
+  problems: (a) the encoder runs and writes the bitstream, but Intel's WSL
+  driver never performs ResolveEncoderOutputMetadata (old and new API, same
+  or separate queue): the resolved metadata stays all zeros, which Mesa
+  reports as a 0-byte frame. The raw hardware metadata has the end offset of
+  the bitstream in qword 7 (verified on 10 frames), a workaround with an
+  Intel-private layout. (b) NV12 transfers into/out of VA surfaces (ffmpeg
+  hwupload/hwdownload) corrupt luma at every size tried (chroma partly
+  exact), so the encoder input is wrong and decoded frames are grey; unknown
+  whether a GPU-side input (e.g. from KWin's GL texture) is affected.
+  (c) hevc_vaapi hangs forever (fence never signals, no TDR); av1 trips an
+  ffmpeg assertion. Also: kpipewire's VA-API encoder takes dmabufs only. 5. presentation without
   encoding (shared memory via WSL's section-backed virtiofs device, Windows-side
   viewer). xrdp rejected (X11 only, llvmpipe, still CPU x264). Note: krdp's
   x264 is already ultrafast + zerolatency, not veryfast.
