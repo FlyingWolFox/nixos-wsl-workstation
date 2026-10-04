@@ -125,10 +125,16 @@ in
           # krdp alone gets a patched kpipewire (swapped in its inputs, so the
           # rest of Plasma keeps the shared library): frame timestamps are
           # whole milliseconds, and frames 16 ms apart were dropped as too
-          # early for a 16.67 ms frame time.
+          # early for a 16.67 ms frame time; and a cheaper path from memfd
+          # frames to x264.
           krdp = kprev.krdp.overrideAttrs (old: let
             kpipewire = kprev.kpipewire.overrideAttrs (o: {
-              patches = (o.patches or [ ]) ++ [ ./patches/kpipewire-frame-time-tolerance.patch ];
+              patches = (o.patches or [ ]) ++ [
+                ./patches/kpipewire-frame-time-tolerance.patch
+                # Half of krdp's CPU went to copies, allocations and a slow
+                # swscale path around x264 (see the patch header).
+                ./patches/kpipewire-memfd-bgra.patch
+              ];
             });
             swap = map (d: if d == kprev.kpipewire then kpipewire else d);
           in {

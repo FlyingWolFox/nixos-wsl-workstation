@@ -60,14 +60,18 @@
   `kpipewire-frame-time-tolerance.patch`, krdp only); KWin paced from the end
   of each recording, read back synchronously on its main thread (missing
   vblanks) and repeated pts across vblanks (`kwin-screencast-memfd.patch`).
+  Measuring CPU: guest % varies 2x between identical runs (vCPUs land on P
+  or E cores, no PMU in the VM): compare A/B runs interleaved, per frame.
   KWin still paints the scene twice per frame (output plus screencast).
 - **RDP plan (agreed 2026-10-03).** CPU matters as much as fps:
-  1. screencast rate (done, above); 2. trim kpipewire's copies (RGBA QImage
-  copy, swscale); 3. hvsocket transport (msrdc over vsock, `wslg_desktop.rdp`
+  1. screencast rate (done, above); 2. kpipewire's copies (done 2026-10-04,
+  `kpipewire-memfd-bgra.patch`: krdp CPU per frame -29%; x264 itself is only
+  ~20-30% of krdp, the rest was conversion, copies, allocation); 3. hvsocket transport (msrdc over vsock, `wslg_desktop.rdp`
   shows a non-RAIL session over hvsocket works; socat bridge first) and a
   vsock bandwidth test (decides whether uncompressed frames are viable);
   4. GPU encode (Mesa d3d12 VA-API reports failed encodes as 0-byte buffers;
-  try Mesa main, kpipewire needs a shm upload path); 5. presentation without
+  try Mesa main, kpipewire needs a shm upload path; nixpkgs FreeRDP is built
+  with WITH_VAAPI_H264_ENCODING, its own encoder is another route); 5. presentation without
   encoding (shared memory via WSL's section-backed virtiofs device, Windows-side
   viewer). xrdp rejected (X11 only, llvmpipe, still CPU x264). Note: krdp's
   x264 is already ultrafast + zerolatency, not veryfast.
