@@ -150,6 +150,9 @@ in
               # an ever-growing backlog and requests ~1 fps. Also logs the
               # requested rate at debug level.
               ./patches/krdp-suspended-frame-ack.patch
+              # Local: the requested frame rate kept stale estimates, scaled
+              # with RTT and was halved; Windows clients got 23.5 fps.
+              ./patches/krdp-frame-rate-estimate.patch
             ];
           });
         }

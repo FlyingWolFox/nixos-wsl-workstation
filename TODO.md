@@ -66,16 +66,32 @@
 - **RDP plan (agreed 2026-10-03).** CPU matters as much as fps:
   1. screencast rate (done, above); 2. kpipewire's copies (done 2026-10-04,
   `kpipewire-memfd-bgra.patch`: krdp CPU per frame -29%; x264 itself is only
-  ~20-30% of krdp, the rest was conversion, copies, allocation); 3. hvsocket transport (msrdc over vsock, `wslg_desktop.rdp`
+  ~20-30% of krdp, the rest was conversion, copies, allocation); 2b. krdp's
+  requested frame rate (done, `krdp-frame-rate-estimate.patch`: stale
+  estimates, RTT term and a 0.5 factor held Windows clients at 23.5 fps; now
+  ~60 fps with mstsc and msrdc at ~22% host CPU); 3. hvsocket transport (msrdc over vsock, `wslg_desktop.rdp`
   shows a non-RAIL session over hvsocket works; socat bridge first) and a
-  vsock bandwidth test (decides whether uncompressed frames are viable);
+  vsock bandwidth test (decides whether uncompressed frames are viable).
+  Done 2026-10-04: works, same fps and CPU as TCP for H.264, RTT 1 ms
+  instead of ~37 ms. Recipe: `socat VSOCK-LISTEN:3390,fork,reuseaddr
+  TCP:127.0.0.1:3390`; `msrdc.exe /wslg /v:<WSL2_VM_ID from
+  /mnt/wslg/weston.log> /hvsocketserviceid:00000D3E-FACB-11E6-BD58-64006A7986D3
+  <file.rdp>` (without /wslg it ignores the hvsocket and times out); the
+  .rdp needs `hvsocketenabled:i:1`, `enablecredsspsupport:i:1`, username and
+  a DPAPI `password 51:b:` (PowerShell ConvertFrom-SecureString). Bandwidth
+  WSL -> Windows process: hvsocket ~2.2 GB/s, TCP via the localhost relay
+  ~124 MB/s; uncompressed 1536x960@60 is ~340 MB/s, so encoder-free frames
+  are viable over hvsocket only. Next: krdp listening on AF_VSOCK itself, a
+  launcher for msrdc (VM ID changes per boot), and the uncompressed/planar
+  GFX codec over hvsocket;
   4. GPU encode (Mesa d3d12 VA-API reports failed encodes as 0-byte buffers;
   try Mesa main, kpipewire needs a shm upload path; nixpkgs FreeRDP is built
   with WITH_VAAPI_H264_ENCODING, its own encoder is another route); 5. presentation without
   encoding (shared memory via WSL's section-backed virtiofs device, Windows-side
   viewer). xrdp rejected (X11 only, llvmpipe, still CPU x264). Note: krdp's
   x264 is already ultrafast + zerolatency, not veryfast.
-- **RDP is now the bottleneck (2026-10-03 comparison).** A live Kubuntu in a
+- **RDP is now the bottleneck (2026-10-03 comparison; since 2026-10-04 we
+  are at ~60 fps vs Hyper-V's 37-40, this entry is history).** A live Kubuntu in a
   Hyper-V VM (llvmpipe, VMConnect basic session: the Windows host
   captures the synthetic framebuffer and encodes, transport over the VM bus)
   feels smoother; PresentMon on the client: YouTube 37-40 fps there, against

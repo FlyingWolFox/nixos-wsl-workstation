@@ -1,0 +1,66 @@
+krdp: request the frame rate the client can take.
+
+updateRequestedFrameRate() never dropped old estimates (it tested
+timeStamp - now > period, which is never true), so the low estimates from
+connection setup stayed in the average for the whole session; it derived
+the rate from the round trip time (1000 / (rtt * backlog)), although GFX
+frames are pipelined, so a 37 ms RTT through WSL's TCP relay meant 13 fps;
+and it halved the result. mstsc and msrdc both settled at 23.5 fps while
+krdp and KWin could deliver ~57. Now: full rate while the client has at
+most two frames outstanding, scaled down in proportion beyond that,
+averaged over the last second, at most 60 fps (the output's refresh; at
+120 msrdc got 85 fps of mostly repeated content). Applies after
+krdp-suspended-frame-ack.patch.
+
+--- a/src/VideoStream.cpp
++++ b/src/VideoStream.cpp
+@@ -130,7 +130,9 @@
+ 
+     std::mutex pendingFramesMutex;
+ 
+-    int maximumFrameRate = 120;
++    // KWin's virtual output runs at 60 Hz; its screencast records on every
++    // damage event, so asking for more encodes frames between refreshes.
++    int maximumFrameRate = 60;
+     std::atomic_int requestedFrameRate = 60;
+     QQueue<FrameRateEstimate> frameRateEstimates;
+     clk::system_clock::time_point lastFrameRateEstimation;
+@@ -506,7 +508,12 @@
+ 
+     FrameRateEstimate estimate;
+     estimate.timeStamp = now;
+-    estimate.estimate = std::min(int(clk::milliseconds(1000) / (rtt * std::max(d->frameDelay.load(), 1))), d->maximumFrameRate);
++    // Frames are pipelined, so the round trip time does not limit the frame
++    // rate (it made a 37 ms RTT mean 13 fps); the client's backlog does: full
++    // rate while it has at most two frames outstanding, less in proportion
++    // beyond that.
++    const int backlog = d->frameDelay.load();
++    estimate.estimate = backlog <= 2 ? d->maximumFrameRate : std::max(1, d->maximumFrameRate * 2 / backlog);
+     d->frameRateEstimates.append(estimate);
+ 
+     if (now - d->lastFrameRateEstimation < FrameRateEstimateAveragePeriod) {
+@@ -518,7 +525,9 @@
+     d->frameRateEstimates.erase(std::remove_if(d->frameRateEstimates.begin(),
+                                                d->frameRateEstimates.end(),
+                                                [now](const auto &estimate) {
+-                                                   return (estimate.timeStamp - now) > FrameRateEstimateAveragePeriod;
++                                                   // was (timeStamp - now), never true: estimates
++                                                   // from connection setup were kept forever
++                                                   return (now - estimate.timeStamp) > FrameRateEstimateAveragePeriod;
+                                                }),
+                                 d->frameRateEstimates.cend());
+ 
+@@ -527,10 +536,9 @@
+     });
+     auto average = sum / d->frameRateEstimates.size();
+ 
+-    // we want some headroom so we can always clear our current load
+-    // and handle any other latency
+-    constexpr qreal targetFrameRateSaturation = 0.5;
+-    auto frameRate = std::max(1.0, average * targetFrameRateSaturation);
++    // The backlog term above already backs off; halving on top of it capped
++    // every client at a fraction of what it could take.
++    auto frameRate = std::max(1.0, qreal(average));
+ 
+     if (frameRate != d->requestedFrameRate) {
+         d->requestedFrameRate = frameRate;
