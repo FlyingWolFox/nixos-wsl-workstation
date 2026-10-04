@@ -116,9 +116,15 @@
   msrdc was slower than the screen (earlier full-screen "45 fps" was the
   queued rate); msrdc's single decode thread was the limit at ~60-100 MB/s
   with 1600-byte PDUs, ~140-230 MB/s with 16256-byte ones. Open:
-  - Full-screen motion is client-bound (~20-24 fps at 9 MB/frame). Next
-    levers are fewer bytes: a lossless codec msrdc decodes cheaply (planar,
-    or real ZGFX compression), or the shared-memory presentation idea (5.).
+  - Full-screen motion is client-bound (~15-24 fps at 9 MB/frame). Next
+    lever is fewer bytes or no RDP for pixels: the shared-memory
+    presentation idea (5.). Lossless codecs, checked 2026-10-04: all decode
+    on the CPU in msrdc (hardware only for H.264/AV1). FreeRDP encodes only
+    Planar (ClearCodec and ZGFX compression are stubs); Planar tested
+    (~/rdp-work/copies/patches/krdp-planar-experiment.patch): huge ratio on
+    gears, but FreeRDP's encoder takes 136 ms per full frame on one thread
+    (~15 ms/MB vs ~3 uncompressed), so fps halved (13 -> 5 full screen,
+    15 -> 8.5 small). Only worth it with a fast (SIMD, threaded) encoder.
   - Left in krdp: FreeRDP's GFX server still copies each PDU into a fresh
     stream and again for ZGFX segmentation (~8% of krdp), and the channel
     write copies into 16 KB pieces; a FreeRDP patch could build the PDU once.
