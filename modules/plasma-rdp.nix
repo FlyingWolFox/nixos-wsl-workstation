@@ -68,6 +68,15 @@ let
   # Not 3389: that port belongs to the Windows RDP service, and mstsc refuses
   # localhost on it anyway.
   rdpPort = 3390;
+  # krdp also listens on this AF_VSOCK port. Windows reaches it as the Hyper-V
+  # socket service <port in hex>-FACB-11E6-BD58-64006A7986D3 of the WSL VM
+  # (plasma-rdp-connect starts msrdc on it). Clients there get uncompressed
+  # video: hvsocket carries ~2.2 GB/s to a Windows process against ~124 MB/s
+  # through WSL's localhost TCP relay, and krdp then only copies the changed
+  # rectangles instead of encoding H.264 (krdp-vsock-uncompressed.patch:
+  # ~34% of a vCPU against ~91% for a 60 fps window).
+  rdpVsockPort = 3390;
+  rdpVsockService = lib.toUpper (lib.fixedWidthString 8 "0" (lib.toHexString rdpVsockPort)) + "-FACB-11E6-BD58-64006A7986D3";
   user = config.wsl.defaultUser;
   # Mesa's d3d12 driver for applications. Off, and broken on this machine:
   # the first GPU write to a stencil buffer (clear or draw, D24S8 or D32F_S8)
@@ -134,6 +143,8 @@ in
                 # Half of krdp's CPU went to copies, allocations and a slow
                 # swscale path around x264 (see the patch header).
                 ./patches/kpipewire-memfd-bgra.patch
+                # Raw changed rectangles for the uncompressed vsock path.
+                ./patches/kpipewire-raw-frames.patch
               ];
             });
             swap = map (d: if d == kprev.kpipewire then kpipewire else d);
@@ -153,6 +164,9 @@ in
               # Local: the requested frame rate kept stale estimates, scaled
               # with RTT and was halved; Windows clients got 23.5 fps.
               ./patches/krdp-frame-rate-estimate.patch
+              # Local: also listen on vsock; vsock clients (msrdc over a
+              # Hyper-V socket) get uncompressed video instead of H.264.
+              ./patches/krdp-vsock-uncompressed.patch
             ];
           });
         }
@@ -379,7 +393,7 @@ in
       fi
       krdpserver --plasma --virtual-monitor ${toString width}x${toString height}@1 \
         --username ${user} --password "$(cat "$dir/password")" \
-        --address 0.0.0.0 --port ${toString rdpPort} \
+        --address 0.0.0.0 --port ${toString rdpPort} --vsock-port ${toString rdpVsockPort} \
         --certificate "$dir/server.crt" --certificate-key "$dir/server.key" &
       pid=$!
       # KWin always keeps its fixed output (Virtual-0), so while a client is
@@ -448,7 +462,9 @@ in
         cat <<MSG
         Starting Plasma. Connect from Windows with:
 
-            mstsc /v:localhost:${toString rdpPort}
+            plasma-rdp-connect   (msrdc over a Hyper-V socket, uncompressed; from
+                                  Windows: wsl.exe -d NixOS plasma-rdp-connect)
+            mstsc /v:localhost:${toString rdpPort}   (TCP, H.264)
 
         user: ${user}
         password: ~/.local/state/krdp/password (created on first start)
@@ -483,6 +499,41 @@ in
         echo "plasma-rdp: session ended."
       '';
     })
+    # Opens the session in msrdc over a Hyper-V socket (krdp's vsock port, see
+    # rdpVsockPort): uncompressed video, no TCP relay. Uses the msrdc that
+    # ships with WSL (WSLg starts it the same way, with /wslg); the VM ID
+    # changes on every boot and is read from WSLg's log. The .rdp file holds
+    # the krdp password as a DPAPI blob for the current Windows user, made by
+    # PowerShell (the password never appears on a command line). Windows asks
+    # once about the unsigned .rdp file ("don't ask again" sticks).
+    (pkgs.writeShellScriptBin "plasma-rdp-connect" ''
+      set -eu
+      mode=fullscreen
+      [ "''${1:-}" = --windowed ] && mode=windowed
+      state="$HOME/.local/state/krdp"
+      [ -s "$state/password" ] || { echo "plasma-rdp-connect: no krdp password yet; start plasma-rdp first." >&2; exit 1; }
+      vmid=$(grep -a -oE 'WSL2_VM_ID=[0-9A-Fa-f-]{36}' /mnt/wslg/weston.log 2>/dev/null | tail -1 | cut -d= -f2)
+      [ -n "$vmid" ] || { echo "plasma-rdp-connect: no WSL VM ID in /mnt/wslg/weston.log (is WSLg running?)" >&2; exit 1; }
+      msrdc="/mnt/c/Program Files/WSL/msrdc.exe"
+      powershell=/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe
+      [ -x "$msrdc" ] || { echo "plasma-rdp-connect: $msrdc not found" >&2; exit 1; }
+      rdp="$state/msrdc-$mode.rdp"
+      if [ ! -s "$rdp" ] || [ "$state/password" -nt "$rdp" ]; then
+        blob=$(cd /mnt/c && KRDP_PW="$(cat "$state/password")" WSLENV=KRDP_PW "$powershell" -NoProfile -Command \
+          '$s = ConvertTo-SecureString -String $env:KRDP_PW -AsPlainText -Force; ConvertFrom-SecureString $s' </dev/null | tr -d '\r\n')
+        [ -n "$blob" ] || { echo "plasma-rdp-connect: could not encrypt the password with PowerShell" >&2; exit 1; }
+        if [ $mode = fullscreen ]; then screen="screen mode id:i:2"; else screen="screen mode id:i:1"; fi
+        (umask 077; printf '%s\r\n' "username:s:${user}" "password 51:b:$blob" \
+          "hvsocketenabled:i:1" "enablecredsspsupport:i:1" "authentication level:i:0" \
+          "prompt for credentials:i:0" "$screen" "desktopwidth:i:${toString width}" \
+          "desktopheight:i:${toString height}" "smart sizing:i:1" "disableconnectionsharing:i:1" \
+          "audiomode:i:2" > "$rdp")
+      fi
+      winpath="\\\\wsl.localhost\\''${WSL_DISTRO_NAME:-NixOS}$(printf '%s' "$rdp" | tr / '\\')"
+      cd /mnt/c
+      setsid "$msrdc" /wslg /v:"$vmid" /hvsocketserviceid:${rdpVsockService} "$winpath" </dev/null >/dev/null 2>&1 &
+      echo "plasma-rdp-connect: msrdc started (VM $vmid, service ${rdpVsockService})."
+    '')
     # One application on the Windows GPU (mesaGpu: d3d12 for GL, dzn for
     # Vulkan), leaving the rest of the session on llvmpipe. Redundant stencil
     # clears are skipped, which is enough for Qt Quick, QOpenGLWidget and

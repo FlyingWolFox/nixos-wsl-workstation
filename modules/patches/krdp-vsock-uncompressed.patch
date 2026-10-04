@@ -1,0 +1,500 @@
+krdp: uncompressed video for clients on AF_VSOCK.
+
+krdpserver --vsock-port N also listens on that vsock port; in a WSL/Hyper-V
+VM the host reaches it as Hyper-V socket service
+<N as 8 hex digits>-FACB-11E6-BD58-64006A7986D3 (msrdc /wslg
+/hvsocketserviceid:...). Such connections (RdpConnection::isVsock) get
+uncompressed GFX instead of H.264: the session asks kpipewire for raw
+frames (PipeWireEncodedStream::Raw, see kpipewire-raw-frames.patch), which
+update a shadow image; the submission thread sends what changed since the
+last send (up to 32 rects, else their bounding box) as uncompressed
+WireToSurface1 commands in one frame, at the requested frame rate. Clients
+without AVC support are accepted for this path. KRDP_GFX_UNCOMPRESSED=1
+forces it for every connection (testing). TCP clients keep H.264.
+
+Measured 2026-10-04 (60 fps window in the session, msrdc over hvsocket):
+krdp ~34% of a vCPU and the host 15% busy, against ~91% / 22% with H.264.
+Full-screen motion costs about what H.264 does. Applies after
+krdp-frame-rate-estimate.patch.
+
+diff -ruN a/server/main.cpp b/server/main.cpp
+--- a/server/main.cpp
++++ b/server/main.cpp
+@@ -43,6 +43,7 @@
+         {u"port"_s, u"The port to use for connections. Defaults to 3389."_s, u"port"_s, u"3389"_s},
+         {u"certificate"_s, u"The TLS certificate file to use."_s, u"certificate"_s, u"server.crt"_s},
+         {u"certificate-key"_s, u"The TLS certificate key to use."_s, u"certificate-key"_s, u"server.key"_s},
++        {u"vsock-port"_s, u"Also listen on this AF_VSOCK port (Hyper-V/WSL hosts); such clients get uncompressed video."_s, u"vsock-port"_s},
+         {u"monitor"_s, u"The index of the monitor to use when streaming."_s, u"monitor"_s, u"-1"_s},
+         {u"virtual-monitor"_s,
+          u"Creates a new virtual output to connect to (WIDTHxHEIGHT@SCALE, e.g. 1920x1080@1). Incompatible with --monitor."_s,
+@@ -88,6 +89,9 @@
+ 
+     server.setAddress(address);
+     server.setPort(port);
++    if (parser.isSet(u"vsock-port"_s)) {
++        server.setVsockPort(parser.value(u"vsock-port"_s).toUInt());
++    }
+ 
+     server.setTlsCertificate(certificate);
+     server.setTlsCertificateKey(certificateKey);
+diff -ruN a/server/SessionController.cpp b/server/SessionController.cpp
+--- a/server/SessionController.cpp
++++ b/server/SessionController.cpp
+@@ -137,6 +137,7 @@
+         wrapper->session->setActiveStream(m_monitorIndex.value_or(-1));
+     }
+     wrapper->session->setVideoQuality(m_quality.value());
++    wrapper->session->setRawFrames(newConnection->videoStream()->uncompressed());
+ 
+     connect(wrapper.get(), &SessionWrapper::connectionDestroyed, this, [this](SessionWrapper *wrapper) {
+         m_wrappers.erase(std::remove_if(m_wrappers.begin(),
+diff -ruN a/src/AbstractSession.cpp b/src/AbstractSession.cpp
+--- a/src/AbstractSession.cpp
++++ b/src/AbstractSession.cpp
+@@ -23,6 +23,7 @@
+     QSize logicalSize;
+     std::optional<quint32> frameRate = 60;
+     std::optional<quint8> quality;
++    bool rawFrames = false;
+     QSet<QObject *> enableRequests;
+ };
+ 
+@@ -66,6 +67,16 @@
+     d->virtualMonitor = virtualMonitor;
+ }
+ 
++void AbstractSession::setRawFrames(bool raw)
++{
++    d->rawFrames = raw;
++}
++
++bool AbstractSession::rawFrames() const
++{
++    return d->rawFrames;
++}
++
+ void AbstractSession::setVideoQuality(quint8 quality)
+ {
+     d->quality = quality;
+diff -ruN a/src/AbstractSession.h b/src/AbstractSession.h
+--- a/src/AbstractSession.h
++++ b/src/AbstractSession.h
+@@ -41,6 +41,13 @@
+     void setVirtualMonitor(const VirtualMonitor &vm);
+     void setVideoQuality(quint8 quality);
+ 
++    /**
++     * Deliver the changed rectangles of each frame uncompressed
++     * (PipeWireEncodedStream::Raw) instead of H.264. Set before the session starts.
++     */
++    void setRawFrames(bool raw);
++    bool rawFrames() const;
++
+     void requestStreamingEnable(QObject *requester);
+     void requestStreamingDisable(QObject *requester);
+ 
+diff -ruN a/src/PlasmaScreencastV1Session.cpp b/src/PlasmaScreencastV1Session.cpp
+--- a/src/PlasmaScreencastV1Session.cpp
++++ b/src/PlasmaScreencastV1Session.cpp
+@@ -187,7 +187,7 @@
+         encodedStream->setNodeId(nodeId);
+         encodedStream->setEncodingPreference(PipeWireBaseEncodedStream::EncodingPreference::Speed);
+         encodedStream->setColorRange(PipeWireBaseEncodedStream::ColorRange::Full);
+-        encodedStream->setEncoder(PipeWireEncodedStream::H264Baseline);
++        encodedStream->setEncoder(rawFrames() ? PipeWireEncodedStream::Raw : PipeWireEncodedStream::H264Baseline);
+         connect(encodedStream, &PipeWireEncodedStream::newPacket, this, &PlasmaScreencastV1Session::onPacketReceived);
+         connect(encodedStream, &PipeWireEncodedStream::sizeChanged, this, &PlasmaScreencastV1Session::setSize);
+         connect(encodedStream, &PipeWireEncodedStream::cursorChanged, this, &PlasmaScreencastV1Session::cursorUpdate);
+diff -ruN a/src/RdpConnection.cpp b/src/RdpConnection.cpp
+--- a/src/RdpConnection.cpp
++++ b/src/RdpConnection.cpp
+@@ -15,6 +15,8 @@
+ #include <fcntl.h>
+ 
+ #include <QHostAddress>
++
++#include <sys/socket.h>
+ #include <QStandardPaths>
+ #include <QTcpSocket>
+ #include <QThread>
+@@ -201,6 +203,7 @@
+     State state = State::Initial;
+ 
+     qintptr socketHandle;
++    bool vsock = false;
+ 
+     std::unique_ptr<InputHandler> inputHandler;
+     std::unique_ptr<VideoStream> videoStream;
+@@ -219,6 +222,11 @@
+ {
+     d->server = server;
+     d->socketHandle = socketHandle;
++    {
++        sockaddr_storage address = {};
++        socklen_t length = sizeof(address);
++        d->vsock = getsockname(int(socketHandle), reinterpret_cast<sockaddr *>(&address), &length) == 0 && address.ss_family == AF_VSOCK;
++    }
+ 
+     d->inputHandler = std::make_unique<InputHandler>(this);
+     d->videoStream = std::make_unique<VideoStream>(this);
+@@ -290,6 +298,11 @@
+     return d->inputHandler.get();
+ }
+ 
++bool RdpConnection::isVsock() const
++{
++    return d->vsock;
++}
++
+ KRdp::VideoStream *RdpConnection::videoStream() const
+ {
+     return d->videoStream.get();
+diff -ruN a/src/RdpConnection.h b/src/RdpConnection.h
+--- a/src/RdpConnection.h
++++ b/src/RdpConnection.h
+@@ -99,6 +99,13 @@
+ 
+     NetworkDetection *networkDetection() const;
+ 
++    /**
++     * Whether the client connected over AF_VSOCK (a Hyper-V socket from the
++     * host, e.g. msrdc to a WSL VM). Such connections are local and fast
++     * (GB/s), so video goes uncompressed instead of H.264.
++     */
++    bool isVsock() const;
++
+ private:
+     friend BOOL peerCapabilities(freerdp_peer *);
+     friend BOOL peerActivate(freerdp_peer *);
+diff -ruN a/src/Server.cpp b/src/Server.cpp
+--- a/src/Server.cpp
++++ b/src/Server.cpp
+@@ -7,6 +7,13 @@
+ #include <vector>
+ 
+ #include <QCoreApplication>
++#include <QSocketNotifier>
++
++#include <cstring>
++
++#include <linux/vm_sockets.h>
++#include <sys/socket.h>
++#include <unistd.h>
+ 
+ #include <freerdp/channels/channels.h>
+ #include <freerdp/freerdp.h>
+@@ -26,6 +33,9 @@
+ 
+     QHostAddress address = QHostAddress::LocalHost;
+     quint16 port = 3389;
++    quint32 vsockPort = 0;
++    int vsockFd = -1;
++    std::unique_ptr<QSocketNotifier> vsockNotifier;
+ 
+     QList<User> users;
+     bool usePamAuthentication = false;
+@@ -67,6 +77,32 @@
+     d->settings = freerdp_settings_new(FREERDP_SETTINGS_SERVER_MODE);
+ 
+     qCDebug(KRDP) << "Listening for connections on" << serverAddress() << serverPort();
++
++    if (d->vsockPort) {
++        d->vsockFd = socket(AF_VSOCK, SOCK_STREAM | SOCK_CLOEXEC, 0);
++        sockaddr_vm address = {};
++        address.svm_family = AF_VSOCK;
++        address.svm_cid = VMADDR_CID_ANY;
++        address.svm_port = d->vsockPort;
++        if (d->vsockFd < 0 || bind(d->vsockFd, reinterpret_cast<sockaddr *>(&address), sizeof(address)) != 0 || ::listen(d->vsockFd, 8) != 0) {
++            qCWarning(KRDP) << "Unable to listen on vsock port" << d->vsockPort << strerror(errno);
++            if (d->vsockFd >= 0) {
++                ::close(d->vsockFd);
++                d->vsockFd = -1;
++            }
++        } else {
++            d->vsockNotifier = std::make_unique<QSocketNotifier>(d->vsockFd, QSocketNotifier::Read);
++            connect(d->vsockNotifier.get(), &QSocketNotifier::activated, this, [this]() {
++                const int client = accept4(d->vsockFd, nullptr, nullptr, SOCK_CLOEXEC);
++                if (client < 0) {
++                    qCWarning(KRDP) << "vsock accept failed" << strerror(errno);
++                    return;
++                }
++                incomingConnection(client);
++            });
++            qCDebug(KRDP) << "Listening for connections on vsock port" << d->vsockPort;
++        }
++    }
+     return true;
+ }
+ 
+@@ -74,6 +110,12 @@
+ {
+     close();
+ 
++    d->vsockNotifier.reset();
++    if (d->vsockFd >= 0) {
++        ::close(d->vsockFd);
++        d->vsockFd = -1;
++    }
++
+     if (d->settings) {
+         freerdp_settings_free(d->settings);
+         d->settings = nullptr;
+@@ -183,4 +225,14 @@
+     return d->settings;
+ }
+ 
++quint32 Server::vsockPort() const
++{
++    return d->vsockPort;
++}
++
++void Server::setVsockPort(quint32 port)
++{
++    d->vsockPort = port;
++}
++
+ #include "moc_Server.cpp"
+diff -ruN a/src/Server.h b/src/Server.h
+--- a/src/Server.h
++++ b/src/Server.h
+@@ -76,6 +76,15 @@
+     void setPort(quint16 newPort);
+ 
+     /**
++     * Also accept connections on this AF_VSOCK port (0, the default: don't).
++     * In a WSL or Hyper-V VM the host reaches it as the Hyper-V socket service
++     * GUID <port as 8 hex digits>-FACB-11E6-BD58-64006A7986D3 (e.g. msrdc
++     * /hvsocketserviceid). Connections arriving here get uncompressed video.
++     */
++    quint32 vsockPort() const;
++    void setVsockPort(quint32 port);
++
++    /**
+      * The list of users allowed to log in to the server.
+      *
+      * At least one user is required for the server to work.
+diff -ruN a/src/VideoStream.cpp b/src/VideoStream.cpp
+--- a/src/VideoStream.cpp
++++ b/src/VideoStream.cpp
+@@ -13,7 +13,9 @@
+ #include <condition_variable>
+ 
+ #include <QDateTime>
++#include <QImage>
+ #include <QQueue>
++#include <QRegion>
+ 
+ #include <freerdp/freerdp.h>
+ #include <freerdp/peer.h>
+@@ -134,6 +136,11 @@
+     // damage event, so asking for more encodes frames between refreshes.
+     int maximumFrameRate = 60;
+     std::atomic_int requestedFrameRate = 60;
++
++    bool raw = false;
++    std::mutex shadowMutex;
++    QImage shadow; // Format_RGB32: B, G, R, X in memory, as GFX XRGB_8888 wants
++    QRegion dirty;
+     QQueue<FrameRateEstimate> frameRateEstimates;
+     clk::system_clock::time_point lastFrameRateEstimation;
+ 
+@@ -146,6 +153,12 @@
+     , d(std::make_unique<Private>())
+ {
+     d->session = session;
++    d->raw = session->isVsock() || qEnvironmentVariableIntValue("KRDP_GFX_UNCOMPRESSED") != 0;
++}
++
++bool VideoStream::uncompressed() const
++{
++    return d->raw;
+ }
+ 
+ VideoStream::~VideoStream()
+@@ -192,6 +205,12 @@
+                 continue;
+             }
+ 
++            if (d->raw) {
++                sendRawUpdate();
++                std::this_thread::sleep_for(std::chrono::milliseconds(1000) / std::max(1, d->requestedFrameRate.load()));
++                continue;
++            }
++
+             VideoFrame nextFrame;
+             {
+                 std::unique_lock lock(d->frameQueueMutex);
+@@ -246,10 +265,133 @@
+         return;
+     }
+ 
++    if (d->raw) {
++        applyRawFrame(frame);
++        return;
++    }
++
+     std::lock_guard lock(d->frameQueueMutex);
+     d->frameQueue.append(frame);
+ }
+ 
++void VideoStream::applyRawFrame(const VideoFrame &frame)
++{
++    const auto *data = reinterpret_cast<const uint8_t *>(frame.data.constData());
++    const qsizetype size = frame.data.size();
++    auto get32 = [data](qsizetype offset) {
++        uint32_t v;
++        memcpy(&v, data + offset, 4);
++        return v;
++    };
++    if (size < 16 || memcmp(data, "KRW1", 4) != 0) {
++        return;
++    }
++    const uint32_t width = get32(4), height = get32(8), count = get32(12);
++    if (width == 0 || height == 0 || width > 16384 || height > 16384 || count > 4096 || size < 16 + qsizetype(count) * 16) {
++        return;
++    }
++
++    std::lock_guard lock(d->shadowMutex);
++    if (d->shadow.size() != QSize(width, height)) {
++        d->shadow = QImage(width, height, QImage::Format_RGB32);
++        d->shadow.fill(Qt::black);
++        d->dirty = QRect(0, 0, width, height);
++    }
++    qsizetype offset = 16 + qsizetype(count) * 16;
++    for (uint32_t i = 0; i < count; ++i) {
++        const QRect r(get32(16 + i * 16), get32(20 + i * 16), get32(24 + i * 16), get32(28 + i * 16));
++        if (!QRect(0, 0, width, height).contains(r)) {
++            return;
++        }
++        const qsizetype rowBytes = qsizetype(r.width()) * 4;
++        if (offset + rowBytes * r.height() > size) {
++            return;
++        }
++        for (int y = 0; y < r.height(); ++y) {
++            memcpy(d->shadow.scanLine(r.y() + y) + r.x() * 4, data + offset, rowBytes);
++            offset += rowBytes;
++        }
++        d->dirty += r;
++    }
++}
++
++bool VideoStream::sendRawUpdate()
++{
++    if (!d->gfxContext || !d->capsConfirmed) {
++        return false;
++    }
++
++    // Take what changed and pack it, under the lock; send outside it.
++    QSize size;
++    std::vector<std::pair<QRect, QByteArray>> rects;
++    {
++        std::lock_guard lock(d->shadowMutex);
++        if (d->shadow.isNull()) {
++            return false;
++        }
++        size = d->shadow.size();
++        if (d->pendingReset) {
++            d->dirty = QRect(QPoint(0, 0), size);
++        }
++        if (d->dirty.isEmpty()) {
++            return false;
++        }
++        QRegion region = d->dirty;
++        d->dirty = QRegion();
++        if (region.rectCount() > 32) {
++            region = region.boundingRect();
++        }
++        for (const QRect &r : region) {
++            QByteArray pixels(qsizetype(r.width()) * r.height() * 4, Qt::Uninitialized);
++            char *out = pixels.data();
++            for (int y = r.top(); y <= r.bottom(); ++y) {
++                memcpy(out, d->shadow.constScanLine(y) + r.x() * 4, r.width() * 4);
++                out += r.width() * 4;
++            }
++            rects.emplace_back(r, std::move(pixels));
++        }
++    }
++
++    if (d->pendingReset) {
++        d->pendingReset = false;
++        performReset(size);
++    }
++
++    d->session->networkDetection()->startBandwidthMeasure();
++    auto frameId = d->frameId++;
++    d->encodedFrames++;
++    {
++        std::lock_guard lock(d->pendingFramesMutex);
++        d->pendingFrames.insert(frameId);
++    }
++
++    RDPGFX_START_FRAME_PDU startFramePdu;
++    RDPGFX_END_FRAME_PDU endFramePdu;
++    auto now = QDateTime::currentDateTimeUtc().time();
++    startFramePdu.timestamp = now.hour() << 22 | now.minute() << 16 | now.second() << 10 | now.msec();
++    startFramePdu.frameId = frameId;
++    endFramePdu.frameId = frameId;
++
++    d->gfxContext->StartFrame(d->gfxContext.get(), &startFramePdu);
++    for (auto &[r, pixels] : rects) {
++        RDPGFX_SURFACE_COMMAND surfaceCommand = {};
++        surfaceCommand.surfaceId = d->surface.id;
++        surfaceCommand.codecId = RDPGFX_CODECID_UNCOMPRESSED;
++        surfaceCommand.format = PIXEL_FORMAT_BGRX32;
++        surfaceCommand.left = r.left();
++        surfaceCommand.top = r.top();
++        surfaceCommand.right = r.left() + r.width();
++        surfaceCommand.bottom = r.top() + r.height();
++        surfaceCommand.data = reinterpret_cast<BYTE *>(pixels.data());
++        surfaceCommand.length = pixels.size();
++        surfaceCommand.extra = nullptr;
++        d->gfxContext->SurfaceCommand(d->gfxContext.get(), &surfaceCommand);
++    }
++    d->gfxContext->EndFrame(d->gfxContext.get(), &endFramePdu);
++    d->session->networkDetection()->stopBandwidthMeasure();
++    return true;
++}
++
+ void VideoStream::reset()
+ {
+     d->pendingReset = true;
+@@ -344,7 +486,8 @@
+         return caps.avcSupported && caps.yuv420Supported;
+     });
+ 
+-    if (!supported) {
++    // The uncompressed codec needs nothing from the client.
++    if (!supported && !d->raw) {
+         qCWarning(KRDP) << "Client does not support H.264 in YUV420 mode!";
+         d->session->close(RdpConnection::CloseReason::VideoInitFailed);
+         return CHANNEL_RC_INITIALIZATION_ERROR;
+diff -ruN a/src/VideoStream.h b/src/VideoStream.h
+--- a/src/VideoStream.h
++++ b/src/VideoStream.h
+@@ -87,6 +87,13 @@
+     void queueFrame(const VideoFrame &frame);
+ 
+     /**
++     * Whether this stream sends uncompressed rectangles (vsock connections)
++     * rather than H.264; the session must then deliver raw frames
++     * (AbstractSession::setRawFrames).
++     */
++    bool uncompressed() const;
++
++    /**
+      * Indicate that the video state should be reset.
+      *
+      * This means the screen resolution and other information of the client
+@@ -114,6 +121,11 @@
+ 
+     void performReset(QSize size);
+     void sendFrame(const VideoFrame &frame);
++    // Uncompressed GFX (vsock connections, or KRDP_GFX_UNCOMPRESSED=1):
++    // kpipewire's raw rectangles update a shadow image, the submission thread
++    // sends what changed since the last send.
++    void applyRawFrame(const VideoFrame &frame);
++    bool sendRawUpdate();
+ 
+     void updateRequestedFrameRate();
+ 

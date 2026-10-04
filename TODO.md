@@ -104,8 +104,13 @@
   local client) but cost krdp as much CPU as H.264 (~6 copies of 340 MB/s);
   v2 (damage rects + shadow buffer in krdp, same notes): msrdc over hvsocket
   ~59 fps with krdp at 34% vCPU / host 15% (H.264: 91% / 22%); full-screen
-  motion ~45 fps at about H.264's cost. Next: productionise (per-connection
-  codec, vsock listener, msrdc launcher, module option);
+  motion ~45 fps at about H.264's cost. Productionised 2026-10-04: krdp
+  listens on vsock 3390 itself, vsock clients get uncompressed, TCP clients
+  H.264; `plasma-rdp-connect` starts msrdc. Open: copy reduction (KWin copies
+  the full frame into the memfd although only the damage is used; kpipewire
+  packet -> QByteArray -> shadow -> per-rect buffer -> FreeRDP stream -> ZGFX
+  copy; buffers allocated per frame; FreeRDP could build the PDU once),
+  native-vsock test with msrdc;
 
   4. GPU encode, investigated 2026-10-04 (driver .9033, Mesa 26.1.8; tools,
   debug patch and notes in ~/rdp-work/vaapi): VA-API needs

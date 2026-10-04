@@ -1,0 +1,291 @@
+kpipewire: a Raw "encoder" that hands out the changed rectangles of each
+frame as BGRX pixels (PipeWireBaseEncodedStream::Raw), for krdp's
+uncompressed GFX path over vsock.
+
+Packet ("KRW1", native endian): width, height, rect count, rects (x, y, w,
+h), then each rect's rows packed. The compositor's damage (requested only for
+Raw streams) is relative to the previous frame, so damage of frames dropped
+by PipeWireProduce's pacing is carried over; full frame at start, on size
+changes and when a frame has no damage information. One copy from the
+memfd, no libavcodec. Applies after kpipewire-memfd-bgra.patch.
+
+diff -ruN a/src/encoder.cpp b/src/encoder.cpp
+--- a/src/encoder.cpp
++++ b/src/encoder.cpp
+@@ -232,6 +232,140 @@
+ {
+ }
+ 
++RawVideoEncoder::RawVideoEncoder(PipeWireProduce *produce)
++    : Encoder(produce)
++{
++}
++
++RawVideoEncoder::~RawVideoEncoder()
++{
++    std::lock_guard lock(m_queueMutex);
++    for (auto packet : m_queue) {
++        av_packet_free(&packet);
++    }
++}
++
++bool RawVideoEncoder::initialize(const QSize &size)
++{
++    m_size = size;
++    m_needFull = true;
++    return true;
++}
++
++void RawVideoEncoder::noteFrame(const PipeWireFrame &frame)
++{
++    if (frame.damage) {
++        m_pendingDamage += *frame.damage;
++    } else {
++        m_needFull = true;
++    }
++}
++
++bool RawVideoEncoder::filterFrame(const PipeWireFrame &frame)
++{
++    if (!frame.dataFrame || frame.dmabuf) {
++        return false;
++    }
++    const auto format = frame.dataFrame->format;
++    if (format != SPA_VIDEO_FORMAT_BGRx && format != SPA_VIDEO_FORMAT_BGRA) {
++        qCWarning(PIPEWIRERECORD_LOGGING) << "rawvideo: unsupported format" << format;
++        return false;
++    }
++    const QSize size = frame.dataFrame->size;
++    const QRect bounds(QPoint(0, 0), size);
++    if (size != m_size) {
++        m_size = size;
++        m_needFull = true;
++    }
++
++    QRegion region = m_needFull ? QRegion(bounds) : (m_pendingDamage & bounds);
++    const bool full = m_needFull;
++    m_needFull = false;
++    m_pendingDamage = QRegion();
++    if (region.isEmpty()) {
++        return false;
++    }
++    // Many small rectangles cost more in PDUs than the pixels they save.
++    if (region.rectCount() > 32) {
++        region = region.boundingRect();
++    }
++
++    size_t bytes = 16;
++    for (const QRect &r : region) {
++        bytes += 16 + size_t(r.width()) * r.height() * 4;
++    }
++    auto data = static_cast<uint8_t *>(av_malloc(bytes + AV_INPUT_BUFFER_PADDING_SIZE));
++    if (!data) {
++        return false;
++    }
++    uint8_t *out = data;
++    auto put32 = [&out](uint32_t v) {
++        memcpy(out, &v, 4);
++        out += 4;
++    };
++    memcpy(out, "KRW1", 4);
++    out += 4;
++    put32(size.width());
++    put32(size.height());
++    put32(region.rectCount());
++    for (const QRect &r : region) {
++        put32(r.x());
++        put32(r.y());
++        put32(r.width());
++        put32(r.height());
++    }
++    const auto src = static_cast<const uint8_t *>(frame.dataFrame->data);
++    const int stride = frame.dataFrame->stride;
++    for (const QRect &r : region) {
++        const size_t rowBytes = size_t(r.width()) * 4;
++        for (int y = r.top(); y <= r.bottom(); ++y) {
++            memcpy(out, src + size_t(y) * stride + size_t(r.x()) * 4, rowBytes);
++            out += rowBytes;
++        }
++    }
++
++    AVPacket *packet = av_packet_alloc();
++    if (!packet || av_packet_from_data(packet, data, int(bytes)) < 0) {
++        av_free(data);
++        av_packet_free(&packet);
++        return false;
++    }
++    if (full) {
++        packet->flags |= AV_PKT_FLAG_KEY;
++    }
++    if (frame.presentationTimestamp) {
++        packet->pts = m_produce->framePts(frame.presentationTimestamp);
++    }
++    {
++        std::lock_guard lock(m_queueMutex);
++        m_queue.push_back(packet);
++        m_filteredSinceEncode++;
++    }
++    return true;
++}
++
++std::pair<int, int> RawVideoEncoder::encodeFrame(int)
++{
++    std::lock_guard lock(m_queueMutex);
++    const int n = m_filteredSinceEncode;
++    m_filteredSinceEncode = 0;
++    return {n, n};
++}
++
++int RawVideoEncoder::receivePacket()
++{
++    std::deque<AVPacket *> ready;
++    {
++        std::lock_guard lock(m_queueMutex);
++        ready.swap(m_queue);
++    }
++    for (auto packet : ready) {
++        m_produce->processPacket(packet);
++        av_packet_free(&packet);
++    }
++    return int(ready.size());
++}
++
+ SoftwareEncoder::~SoftwareEncoder()
+ {
+     av_buffer_pool_uninit(&m_framePool);
+diff -ruN a/src/encoder_p.h b/src/encoder_p.h
+--- a/src/encoder_p.h
++++ b/src/encoder_p.h
+@@ -8,9 +8,11 @@
+ 
+ #pragma once
+ 
++#include <deque>
+ #include <mutex>
+ 
+ #include <QObject>
++#include <QRegion>
+ 
+ #include "dmabufhandler.h"
+ #include "pipewireproduce_p.h"
+@@ -161,6 +163,46 @@
+ };
+ 
+ /**
++ * Not an encoder: hands out the damaged rectangles of each frame as raw BGRX
++ * pixels, for krdp's uncompressed GFX path (PipeWireBaseEncodedStream::Raw). Packet
++ * layout (native endian):
++ *   char magic[4] = "KRW1"; uint32 width, height, rectCount;
++ *   rectCount x { uint32 x, y, w, h };
++ *   then per rect h rows of w * 4 bytes.
++ * KWin's damage is relative to the previous frame, so damage of frames that
++ * PipeWireProduce drops before filterFrame() is carried over (noteFrame()).
++ */
++class RawVideoEncoder : public Encoder
++{
++public:
++    RawVideoEncoder(PipeWireProduce *produce);
++    ~RawVideoEncoder() override;
++    bool initialize(const QSize &size) override;
++    bool filterFrame(const PipeWireFrame &frame) override;
++    std::pair<int, int> encodeFrame(int maximumFrames) override;
++    int receivePacket() override;
++    void finish() override
++    {
++    }
++    /// Every received frame, also the ones dropped before filterFrame().
++    void noteFrame(const PipeWireFrame &frame);
++
++protected:
++    int percentageToAbsoluteQuality(const std::optional<quint8> &) override
++    {
++        return -1;
++    }
++
++private:
++    QSize m_size;
++    QRegion m_pendingDamage;
++    bool m_needFull = true;
++    std::mutex m_queueMutex;
++    std::deque<AVPacket *> m_queue;
++    int m_filteredSinceEncode = 0;
++};
++
++/**
+  * Encoder subclass that can be used as base class for hardware encoders.
+  */
+ class HardwareEncoder : public Encoder
+diff -ruN a/src/pipewirebaseencodedstream.cpp b/src/pipewirebaseencodedstream.cpp
+--- a/src/pipewirebaseencodedstream.cpp
++++ b/src/pipewirebaseencodedstream.cpp
+@@ -250,6 +250,7 @@
+                                                      PipeWireBaseEncodedStream::H264Baseline,
+                                                      PipeWireBaseEncodedStream::WebP,
+                                                      PipeWireBaseEncodedStream::Gif,
++                                                     PipeWireBaseEncodedStream::Raw,
+                                                     };
+     auto removeUnavailableEncoders = [&vaapi](const PipeWireBaseEncodedStream::Encoder &encoder) {
+         switch (encoder) {
+@@ -271,6 +272,8 @@
+             }
+         case PipeWireBaseEncodedStream::WebP:
+             return !avcodec_find_encoder_by_name("libwebp");
++        case PipeWireBaseEncodedStream::Raw:
++            return false;
+         case PipeWireBaseEncodedStream::Gif:
+             return !avcodec_find_encoder_by_name("gif");
+         default:
+diff -ruN a/src/pipewirebaseencodedstream.h b/src/pipewirebaseencodedstream.h
+--- a/src/pipewirebaseencodedstream.h
++++ b/src/pipewirebaseencodedstream.h
+@@ -38,6 +38,10 @@
+         H264Baseline,
+         WebP,
+         Gif,
++        /// Not encoded: the changed rectangles of each frame as BGRX pixels
++        /// (see RawVideoEncoder), for RDP's uncompressed codec over a fast
++        /// local transport.
++        Raw,
+     };
+     Q_ENUM(Encoder)
+ 
+diff -ruN a/src/pipewireproduce.cpp b/src/pipewireproduce.cpp
+--- a/src/pipewireproduce.cpp
++++ b/src/pipewireproduce.cpp
+@@ -66,6 +66,11 @@
+     m_stream->setUsageHint(Encoder::supportsHardwareEncoding() ? PipeWireSourceStream::UsageHint::EncodeHardware
+                                                                : PipeWireSourceStream::UsageHint::EncodeSoftware);
+ 
++    // The raw path sends only what changed: ask for the compositor's damage.
++    if (m_encoderType == PipeWireBaseEncodedStream::Raw) {
++        m_stream->setDamageEnabled(true);
++    }
++
+     bool created = m_stream->createStream(m_nodeId, m_fd);
+     if (!created || !m_stream->error().isEmpty()) {
+         qCWarning(PIPEWIRERECORD_LOGGING) << "failed to set up stream for" << m_nodeId << m_stream->error();
+@@ -297,6 +302,10 @@
+ {
+     auto f = frame;
+ 
++    if (auto raw = dynamic_cast<RawVideoEncoder *>(m_encoder.get())) {
++        raw->noteFrame(frame);
++    }
++
+     m_lastFrame = frame;
+     if (m_enableFrameRepeat) {
+         m_frameRepeatTimer->start();
+@@ -402,6 +411,13 @@
+     auto size = m_stream->size();
+ 
+     switch (m_encoderType) {
++    case PipeWireBaseEncodedStream::Raw: {
++        auto encoder = std::make_unique<RawVideoEncoder>(this);
++        if (setupEncoder(encoder.get(), size)) {
++            return encoder;
++        }
++        break;
++    }
+     case PipeWireBaseEncodedStream::H264Baseline:
+     case PipeWireBaseEncodedStream::H264Main: {
+         auto profile = m_encoderType == PipeWireBaseEncodedStream::H264Baseline ? Encoder::H264Profile::Baseline : Encoder::H264Profile::Main;
