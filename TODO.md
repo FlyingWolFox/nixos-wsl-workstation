@@ -131,10 +131,20 @@
     smooth large drags, low lag, sharp with Windows display scaling, Plasma cursor
     shapes, minimize/restore like any borderless app (Meta+Down). Clipboard
     fixed 2026-10-04 (krdp-plasma-clipboard.patch: never wired in --plasma
-    mode). Open: Meta and Alt+Tab go to Windows (try keyboardhook:i:1, else
-    a Windows-side keyboard hook forwarding to krdp); the window opens
-    without focus (Windows' foreground lock, msrdc started from WSL); sleep/
-    resume and msrdc reconnect untested. Possible next: KWin
+    mode). Keys: Windows keeps Meta, Alt+Tab, Alt+F4 in RemoteApp mode
+    (keyboardhook:i:1 does not help); plasma-keys.exe (pkgs/plasma-keys)
+    takes them while the window has focus and sends them to krdp
+    (krdp-keys-side-channel.patch); Meta+Shift+Down minimizes; it also
+    brings the window to the front at start. Open: sleep/resume and msrdc
+    reconnect untested; Windows Defender may one day dislike an unsigned
+    keyboard hook.
+  - KWin's own Qt Quick windows (Alt+Tab switcher popup, probably OSDs and
+    snap outlines) never appear on d3d12: "QRhiGles2: Failed to make context
+    current" / "Failed to create RHI". The QPA plugin renders internal
+    windows into GBM dmabufs imported as textures, which d3d12 cannot import
+    (same as the virtual output, kwin-virtual-texture-layer.patch). Without
+    the popup the switcher also selects "one tab ahead" of the highlighted
+    window. Fix: render internal windows into a plain texture. Possible next: KWin
     writing straight into the shared buffer (skip krdp's copy), two
     buffers to write while msrdc reads. Lossless codecs, checked 2026-10-04: all decode
     on the CPU in msrdc (hardware only for H.264/AV1). FreeRDP encodes only

@@ -1,0 +1,250 @@
+krdp: keys from the Windows host on a vsock port (RemoteApp mode).
+
+In RemoteApp mode Windows keeps Meta, Alt+Tab, Alt+F4 and similar keys for
+itself when the desktop window has focus (keyboardhook in the .rdp file does
+not apply to RemoteApp windows). plasma-keys.exe (pkgs/plasma-keys) takes
+them with a low-level keyboard hook while that window has focus and sends
+them here: krdpserver --keys-vsock-port N (or KRDP_KEYS_VSOCK_PORT) accepts
+connections from the host only (CID 2), wants a user's password and a
+newline first, then 4-byte records (uint16 RDP scancode, uint16 KBD_FLAGS_*,
+little endian) that go to the latest RemoteApp connection's input handler as
+if msrdc had sent them. Tested 2026-10-05: Meta, Meta combinations, Alt+Tab
+and Alt+F4 reach Plasma. Applies after krdp-plasma-clipboard.patch.
+
+diff --git a/server/main.cpp b/server/main.cpp
+index 153ed42..2d40aa4 100644
+--- a/server/main.cpp
++++ b/server/main.cpp
+@@ -44,6 +44,7 @@ int main(int argc, char **argv)
+         {u"certificate"_s, u"The TLS certificate file to use."_s, u"certificate"_s, u"server.crt"_s},
+         {u"certificate-key"_s, u"The TLS certificate key to use."_s, u"certificate-key"_s, u"server.key"_s},
+         {u"vsock-port"_s, u"Also listen on this AF_VSOCK port (Hyper-V/WSL hosts); such clients get uncompressed video."_s, u"vsock-port"_s},
++        {u"keys-vsock-port"_s, u"Listen on this AF_VSOCK port for keys from the Windows-side helper (RemoteApp mode)."_s, u"keys-vsock-port"_s},
+         {u"shared-memory"_s, u"Mount point of WSL's wslg virtiofs device: vsock clients in RemoteApp mode get the desktop from shared memory."_s, u"shared-memory"_s},
+         {u"monitor"_s, u"The index of the monitor to use when streaming."_s, u"monitor"_s, u"-1"_s},
+         {u"virtual-monitor"_s,
+@@ -93,6 +94,9 @@ int main(int argc, char **argv)
+     if (parser.isSet(u"vsock-port"_s)) {
+         server.setVsockPort(parser.value(u"vsock-port"_s).toUInt());
+     }
++    if (parser.isSet(u"keys-vsock-port"_s)) {
++        server.setKeysVsockPort(parser.value(u"keys-vsock-port"_s).toUInt());
++    }
+     if (parser.isSet(u"shared-memory"_s)) {
+         server.setSharedMemoryPath(parser.value(u"shared-memory"_s));
+     }
+diff --git a/src/InputHandler.h b/src/InputHandler.h
+index 0b139e4..862c514 100644
+--- a/src/InputHandler.h
++++ b/src/InputHandler.h
+@@ -71,6 +71,17 @@ private:
+     bool keyboardEvent(uint16_t code, uint16_t flags);
+     bool unicodeKeyboardEvent(uint16_t code, uint16_t flags);
+ 
++public:
++    /**
++     * A key from outside RDP (the Windows-side keyboard helper, see
++     * Server::keysVsockPort()): RDP scancode and KBD_FLAGS_*, as from the client.
++     */
++    bool sideChannelKeyboardEvent(uint16_t code, uint16_t flags)
++    {
++        return keyboardEvent(code, flags);
++    }
++
++private:
+     class Private;
+     const std::unique_ptr<Private> d;
+ };
+diff --git a/src/Server.cpp b/src/Server.cpp
+index f05146f..7b7e1cc 100644
+--- a/src/Server.cpp
++++ b/src/Server.cpp
+@@ -19,6 +19,7 @@
+ #include <freerdp/freerdp.h>
+ #include <winpr/ssl.h>
+ 
++#include "InputHandler.h"
+ #include "RdpConnection.h"
+ 
+ #include "krdp_logging.h"
+@@ -40,6 +41,21 @@ public:
+     int vsockFd = -1;
+     std::unique_ptr<QSocketNotifier> vsockNotifier;
+ 
++    // Keys from the Windows host (keysVsockPort()); KRDP_KEYS_VSOCK_PORT for
++    // builds loaded into another krdpserver executable.
++    quint32 keysPort = qEnvironmentVariableIntValue("KRDP_KEYS_VSOCK_PORT");
++    int keysFd = -1;
++    std::unique_ptr<QSocketNotifier> keysNotifier;
++    struct KeysClient {
++        int fd = -1;
++        std::unique_ptr<QSocketNotifier> notifier;
++        QByteArray buffer;
++        bool authenticated = false;
++    };
++    std::vector<std::unique_ptr<KeysClient>> keysClients;
++
++    void closeKeysClient(KeysClient *client);
++
+     QList<User> users;
+     bool usePamAuthentication = false;
+ 
+@@ -106,13 +122,127 @@ bool Server::start()
+             qCDebug(KRDP) << "Listening for connections on vsock port" << d->vsockPort;
+         }
+     }
++
++    if (d->keysPort) {
++        d->keysFd = socket(AF_VSOCK, SOCK_STREAM | SOCK_CLOEXEC, 0);
++        sockaddr_vm address = {};
++        address.svm_family = AF_VSOCK;
++        address.svm_cid = VMADDR_CID_ANY;
++        address.svm_port = d->keysPort;
++        if (d->keysFd < 0 || bind(d->keysFd, reinterpret_cast<sockaddr *>(&address), sizeof(address)) != 0 || ::listen(d->keysFd, 4) != 0) {
++            qCWarning(KRDP) << "Unable to listen for keys on vsock port" << d->keysPort << strerror(errno);
++            if (d->keysFd >= 0) {
++                ::close(d->keysFd);
++                d->keysFd = -1;
++            }
++        } else {
++            d->keysNotifier = std::make_unique<QSocketNotifier>(d->keysFd, QSocketNotifier::Read);
++            connect(d->keysNotifier.get(), &QSocketNotifier::activated, this, &Server::acceptKeysClient);
++            qCDebug(KRDP) << "Listening for keys on vsock port" << d->keysPort;
++        }
++    }
+     return true;
+ }
+ 
++void Server::Private::closeKeysClient(KeysClient *client)
++{
++    ::close(client->fd);
++    std::erase_if(keysClients, [client](const auto &c) {
++        return c.get() == client;
++    });
++}
++
++void Server::acceptKeysClient()
++{
++    sockaddr_vm peer = {};
++    socklen_t length = sizeof(peer);
++    const int fd = accept4(d->keysFd, reinterpret_cast<sockaddr *>(&peer), &length, SOCK_CLOEXEC | SOCK_NONBLOCK);
++    if (fd < 0) {
++        return;
++    }
++    if (peer.svm_cid != VMADDR_CID_HOST) {
++        qCWarning(KRDP) << "keys: refusing a connection from vsock CID" << peer.svm_cid;
++        ::close(fd);
++        return;
++    }
++    auto client = std::make_unique<Private::KeysClient>();
++    client->fd = fd;
++    client->notifier = std::make_unique<QSocketNotifier>(fd, QSocketNotifier::Read);
++    auto c = client.get();
++    connect(c->notifier.get(), &QSocketNotifier::activated, this, [this, c]() {
++        char chunk[512];
++        const ssize_t n = ::read(c->fd, chunk, sizeof(chunk));
++        if (n <= 0) {
++            if (n == 0 || (errno != EAGAIN && errno != EINTR)) {
++                d->closeKeysClient(c);
++            }
++            return;
++        }
++        c->buffer.append(chunk, n);
++        if (!c->authenticated) {
++            const qsizetype newline = c->buffer.indexOf('\n');
++            if (newline < 0) {
++                if (c->buffer.size() > 1024) {
++                    d->closeKeysClient(c);
++                }
++                return;
++            }
++            const QString password = QString::fromUtf8(c->buffer.left(newline));
++            c->buffer.remove(0, newline + 1);
++            const bool known = std::any_of(d->users.cbegin(), d->users.cend(), [&password](const User &user) {
++                return !user.password.isEmpty() && !user.readOnly && user.password == password;
++            });
++            if (!known) {
++                qCWarning(KRDP) << "keys: wrong password, closing";
++                d->closeKeysClient(c);
++                return;
++            }
++            c->authenticated = true;
++            qCDebug(KRDP) << "keys: helper connected";
++        }
++        // The latest RemoteApp connection gets the keys.
++        RdpConnection *target = nullptr;
++        for (const auto &session : d->sessions) {
++            if (session->isRemoteApp()) {
++                target = session.get();
++            }
++        }
++        while (c->buffer.size() >= 4) {
++            const auto *b = reinterpret_cast<const uchar *>(c->buffer.constData());
++            const uint16_t code = b[0] | (b[1] << 8);
++            const uint16_t flags = b[2] | (b[3] << 8);
++            c->buffer.remove(0, 4);
++            if (target) {
++                target->inputHandler()->sideChannelKeyboardEvent(code, flags);
++            }
++        }
++    });
++    d->keysClients.push_back(std::move(client));
++}
++
++quint32 Server::keysVsockPort() const
++{
++    return d->keysPort;
++}
++
++void Server::setKeysVsockPort(quint32 port)
++{
++    d->keysPort = port;
++}
++
+ void Server::stop()
+ {
+     close();
+ 
++    for (auto &client : d->keysClients) {
++        ::close(client->fd);
++    }
++    d->keysClients.clear();
++    d->keysNotifier.reset();
++    if (d->keysFd >= 0) {
++        ::close(d->keysFd);
++        d->keysFd = -1;
++    }
+     d->vsockNotifier.reset();
+     if (d->vsockFd >= 0) {
+         ::close(d->vsockFd);
+diff --git a/src/Server.h b/src/Server.h
+index 2711b19..2e7da9a 100644
+--- a/src/Server.h
++++ b/src/Server.h
+@@ -93,6 +93,18 @@ public:
+     QString sharedMemoryPath() const;
+     void setSharedMemoryPath(const QString &path);
+ 
++    /**
++     * Also listen on this AF_VSOCK port for keys from the Windows host (0:
++     * don't). In RemoteApp mode Windows keeps Meta, Alt+Tab and similar keys
++     * for itself; a helper there (plasma-keys.exe) catches them while the
++     * desktop window has focus and sends them here. Only the host (CID 2) may
++     * connect; it first sends a user's password and a newline, then 4-byte
++     * records (uint16 RDP scancode, uint16 KBD_FLAGS_*, little endian) that go
++     * to the RemoteApp connection as if typed in msrdc.
++     */
++    quint32 keysVsockPort() const;
++    void setKeysVsockPort(quint32 port);
++
+     /**
+      * The list of users allowed to log in to the server.
+      *
+@@ -138,6 +150,7 @@ protected:
+      * Overridden from QTcpServer
+      */
+     void incomingConnection(qintptr handle) override;
++    void acceptKeysClient();
+ 
+ private:
+     friend class RdpConnection;

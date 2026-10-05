@@ -86,6 +86,14 @@ let
   # does the same for the whole desktop (krdp-vsock-shared-window.patch,
   # plasma-rdp-connect's default mode).
   sharedMemoryDir = "/mnt/wslg-shm";
+  # In RemoteApp mode Windows keeps Meta, Alt+Tab, Alt+F4 & co. for itself.
+  # plasma-keys.exe (pkgs/plasma-keys, started by plasma-rdp-connect) takes
+  # them while the desktop window has focus and sends them to krdp on this
+  # vsock port (krdp-keys-side-channel.patch). Meta+Shift+Down minimizes the
+  # window (Meta+Down is Plasma's then).
+  rdpKeysPort = 3392;
+  rdpKeysService = lib.toUpper (lib.fixedWidthString 8 "0" (lib.toHexString rdpKeysPort)) + "-FACB-11E6-BD58-64006A7986D3";
+  plasmaKeys = pkgs.callPackage ../pkgs/plasma-keys { };
   user = config.wsl.defaultUser;
   # Mesa's d3d12 driver for applications. Off, and broken on this machine:
   # the first GPU write to a stencil buffer (clear or draw, D24S8 or D32F_S8)
@@ -199,6 +207,8 @@ in
               ./patches/krdp-vsock-shared-window.patch
               # Local: the clipboard was never shared in --plasma mode.
               ./patches/krdp-plasma-clipboard.patch
+              # Local: keys Windows keeps in RemoteApp mode, from plasma-keys.exe.
+              ./patches/krdp-keys-side-channel.patch
             ];
           });
         }
@@ -443,6 +453,7 @@ in
       krdpserver --plasma --virtual-monitor ${toString width}x${toString height}@1 "''${shm[@]}" \
         --username ${user} --password "$(cat "$dir/password")" \
         --address 0.0.0.0 --port ${toString rdpPort} --vsock-port ${toString rdpVsockPort} \
+        --keys-vsock-port ${toString rdpKeysPort} \
         --certificate "$dir/server.crt" --certificate-key "$dir/server.key" &
       pid=$!
       # KWin always keeps its fixed output (Virtual-0), so while a client is
@@ -614,6 +625,13 @@ in
       [ $mode = remoteapp ] && shm=("/wslgsharedmemorypath:WSL\\$vmid\\wslg")
       setsid "$msrdc" /wslg /v:"$vmid" /hvsocketserviceid:${rdpVsockService} "''${shm[@]}" "$winpath" </dev/null >/dev/null 2>&1 &
       echo "plasma-rdp-connect: msrdc started ($mode, VM $vmid, service ${rdpVsockService})."
+      if [ $mode = remoteapp ]; then
+        # The keyboard helper (see rdpKeysPort); one per Windows session, it
+        # exits when the desktop window is gone. Password via the environment.
+        KRDP_PW="$(cat "$state/password")"
+        PLASMA_KEYS_PASSWORD="$KRDP_PW" WSLENV=PLASMA_KEYS_PASSWORD \
+          setsid ${plasmaKeys}/bin/plasma-keys.exe "$vmid" ${rdpKeysService} </dev/null >/dev/null 2>&1 &
+      fi
     '')
     # One application on the Windows GPU (mesaGpu: d3d12 for GL, dzn for
     # Vulkan), leaving the rest of the session on llvmpipe. Redundant stencil
