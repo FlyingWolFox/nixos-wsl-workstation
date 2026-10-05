@@ -549,6 +549,11 @@ in
         # WSLg's sockets must not leak into the session: Plasma apps have to
         # talk to our KWin, not to Weston.
         unset DISPLAY WAYLAND_DISPLAY
+        # The same for the user manager, where wslg-environment puts them for
+        # the WSLg-side daemons (modules/wslg-desktop.nix). Those daemons go
+        # too: plasmashell must own org.freedesktop.Notifications, and a
+        # ksecretd started for WSLg would put its prompts there.
+        systemctl --user stop wslg-environment.service WslNotifyd.service ksecretd.service 2>/dev/null || true
         # startplasma imports this environment into the systemd user manager,
         # so it reaches every session unit and app. GLX clients on the
         # session's Xwayland would otherwise crash in Mesa's zink probe (see
@@ -571,6 +576,11 @@ in
         wait "$pid" || true
         trap - INT TERM
         systemctl --user stop plasma-workspace.target graphical-session.target 2>/dev/null || true
+        # Back to WSLg: a ksecretd started during the session points at its
+        # displays; the next request starts it again on WSLg's.
+        systemctl --user unset-environment XAUTHORITY 2>/dev/null || true
+        systemctl --user stop ksecretd.service 2>/dev/null || true
+        systemctl --user start wslg-environment.service 2>/dev/null || true
         echo "plasma-rdp: session ended."
       '';
     })
