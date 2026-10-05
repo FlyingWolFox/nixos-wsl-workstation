@@ -144,7 +144,12 @@
     windows into GBM dmabufs imported as textures, which d3d12 cannot import
     (same as the virtual output, kwin-virtual-texture-layer.patch). Without
     the popup the switcher also selects "one tab ahead" of the highlighted
-    window. Fix: render internal windows into a plain texture. Possible next: KWin
+    window. Tried 2026-10-05 (~/rdp-work/kwin-qpa): render internal windows
+    into a plain texture read back into shm buffers. It renders, and Qt
+    Quick's stencil clear on the depth-stencil FBO removed the D3D12 device
+    (TDR, Windows recovered). Next attempt only with the user's go: an FBO
+    without stencil (Qt Quick then clips with scissor only), or KWin's
+    internal windows rendered by llvmpipe/QPainter instead of d3d12. Possible next: KWin
     writing straight into the shared buffer (skip krdp's copy), two
     buffers to write while msrdc reads. Lossless codecs, checked 2026-10-04: all decode
     on the CPU in msrdc (hardware only for H.264/AV1). FreeRDP encodes only
