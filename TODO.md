@@ -63,6 +63,23 @@
   Measuring CPU: guest % varies 2x between identical runs (vCPUs land on P
   or E cores, no PMU in the VM): compare A/B runs interleaved, per frame.
   KWin still paints the scene twice per frame (output plus screencast).
+- **krdp sometimes hangs on stop** (2026-10-05): after a RemoteApp session
+  whose msrdc was killed, systemd killed krdp after its stop timeout and the
+  unit stayed failed, so the next Plasma session had no krdp. Suspect the
+  SharedWindow/RAIL teardown or the submission thread waiting for a present
+  ack.
+- **Own paravirtualized GPU via API remoting (idea, 2026-10-05).** With the
+  shared-memory sections working, forward Vulkan (and GL through Zink) to a
+  Windows process instead of using Intel's Linux D3D12 user driver (the
+  stencil bug lives there). Candidates: Mesa's Venus guest driver (has a
+  vtest transport: socket + shared memory, no virtio needed) or gfxstream
+  (its host already runs on Windows for the Android emulator), a host
+  service on Intel's mature Windows Vulkan/D3D12 driver, commands over
+  hvsocket, buffers in WSL sections that D3D12 can map as heaps
+  (OpenExistingHeapFromFileMapping). Presenting: KWin composites through the
+  same path and the result goes to the RemoteApp window without a readback.
+  Research project (weeks for a prototype, months to be dependable); the
+  VA-API proxy below is the smaller first step on the same plumbing.
 - **VA-API proxy to Windows (idea, 2026-10-04).** Since d3d12 video is broken
   on this machine (see GPU encode in the RDP plan), forward VA-API to Windows
   instead: a libva backend driver in Linux (template: nvidia-vaapi-driver)
