@@ -20,7 +20,7 @@
   shows the reason); Mesa main has two likely fixes (!42990, !43042).
 - **Applications on the GPU (`gpuApps`).** Status 2026-10-03 (details, patches
   and logs on branch `gpu-apps-experiments`, `experiments/gpu-apps/`):
-  stencil writes remove the device (Intel bug, also on driver .9033); skipping
+  stencil writes remove the device (Intel bug, also on drivers .9033 and .9150, 2026-11-07); skipping
   redundant stencil clears in Mesa fixes most apps; Mesa must be built
   without LLVM (Intel's guest shader compiler bundles LLVM 14, Firefox
   crashed in Mesa's LLVM 21); threaded contexts corrupt rendering and
@@ -50,7 +50,7 @@
      API remoting through a VMM (`vmm-proxy-rendering.md`).
 - **Upstream reports (drafts in `~/gpu-apps-tests/`, copies on the branch).**
   microsoft/WSL#12634 comment (`wsl-12634-comment.md`, stencil finding, driver
-  .9033 included); Mesa issue (`mesa-issue-draft.md`) with
+  .9033 and .9150 included); Mesa issue (`mesa-issue-draft.md`) with
   `d3d12-atomic-state-mask.patch` (needs a portable atomic); optional Mesa MR
   for the stencil-clear skip; microsoft/wslg issue (`wslg-weston-crash-draft.md`,
   logs in `wslg-crash/`).
