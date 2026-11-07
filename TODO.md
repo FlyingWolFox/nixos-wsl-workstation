@@ -174,10 +174,10 @@
     (krdp-keys-side-channel.patch); Meta+Shift+Down minimizes; it also
     brings the window to the front at start. Open: sleep/resume and msrdc
     reconnect untested; Windows Defender may one day dislike an unsigned
-    keyboard hook. plasma-keys.exe gives up when the desktop window is not
-    there yet (2026-11-07: msrdc's first-connection security prompt held the
-    window back, the helper exited, Windows kept Alt+Tab): it should wait
-    for the window, or plasma-rdp-connect should start it later.
+    keyboard hook. Fixed 2026-11-07: plasma-keys.exe waits 10 minutes for the
+    first window (msrdc's security prompt) and a new helper takes over from a
+    running one (quit event), so a stale one can no longer swallow the start;
+    plasma-rdp-connect refuses when krdp is not listening.
   - ~~KWin's own Qt Quick windows~~ fixed 2026-11-07: KWin on mesaGpu
     (stencil clear skipped) plus kwin-qpa-texture-readback.patch; the
     Alt+Tab switcher appears and selects the highlighted window, no TDR on

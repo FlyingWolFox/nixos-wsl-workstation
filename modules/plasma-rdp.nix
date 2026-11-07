@@ -409,20 +409,17 @@ in
     LockOnResume=false
   '';
 
-  # System defaults (overridable per user in ~/.config): every blurred or
-  # translucent pixel is llvmpipe work, and every animation is a burst of
-  # frames through the encoder.
+  # System defaults (overridable per user in ~/.config). Animations are on
+  # (since 2026-11-07): KWin composites on the GPU and RemoteApp presents from
+  # shared memory, so a burst of frames no longer costs llvmpipe and x264 time
+  # (mstsc over TCP still encodes every frame). Blur, background contrast and
+  # translucency stay off until measured: they repaint everything behind a
+  # translucent surface whenever it changes.
   environment.etc."xdg/kwinrc".text = ''
     [Plugins]
     blurEnabled=false
     contrastEnabled=false
     kwin4_effect_translucencyEnabled=false
-    kwin4_effect_squashEnabled=false
-    kwin4_effect_scaleEnabled=false
-  '';
-  environment.etc."xdg/kdeglobals".text = ''
-    [KDE]
-    AnimationDurationFactor=0
   '';
 
   # ---- RDP server ----------------------------------------------------------
@@ -632,6 +629,11 @@ in
       fi
       state="$HOME/.local/state/krdp"
       [ -s "$state/password" ] || { echo "plasma-rdp-connect: no krdp password yet; start plasma-rdp first." >&2; exit 1; }
+      # Without krdp, msrdc only shows a window that never connects.
+      if ! ${pkgs.iproute2}/bin/ss --vsock -l -n | awk '{print $5}' | grep -qx '\*:${toString rdpVsockPort}'; then
+        echo "plasma-rdp-connect: no Plasma session (krdp is not listening); start it with plasma-rdp first." >&2
+        exit 1
+      fi
       vmid=$(grep -a -oE 'WSL2_VM_ID=[0-9A-Fa-f-]{36}' /mnt/wslg/weston.log 2>/dev/null | tail -1 | cut -d= -f2)
       [ -n "$vmid" ] || { echo "plasma-rdp-connect: no WSL VM ID in /mnt/wslg/weston.log (is WSLg running?)" >&2; exit 1; }
       msrdc="/mnt/c/Program Files/WSL/msrdc.exe"

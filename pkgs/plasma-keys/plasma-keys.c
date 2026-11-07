@@ -12,7 +12,8 @@
 // Alt+Tab, Alt+Esc, Alt+F4, Ctrl+Esc. Meta+Shift+Down minimizes the Plasma
 // window (Meta+Down goes to Plasma now). Also brings the window to the front
 // once when it appears (msrdc started from WSL cannot take the focus itself).
-// Exits when the window is gone for good. Log: %TEMP%\plasma-keys.log.
+// Exits when the window is gone for good, or when a newer helper takes over.
+// Log: %TEMP%\plasma-keys.log.
 #define WIN32_LEAN_AND_MEAN
 #include <winsock2.h>
 #include <windows.h>
@@ -280,12 +281,25 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show)
     strncpy(g_password, pw, sizeof(g_password) - 1);
     g_logKeys = getenv("PLASMA_KEYS_LOG") != NULL;
 
-    // One helper per desktop session; a running one picks up a new window.
-    HANDLE mutex = CreateMutexW(NULL, TRUE, L"Local\\plasma-keys");
-    if (GetLastError() == ERROR_ALREADY_EXISTS) {
-        logmsg("already running");
-        return 0;
+    // One helper per desktop session. A new one takes over from a running one
+    // (which may be about to give up waiting, or hold the VM ID and password
+    // of an earlier WSL boot): it signals the quit event and waits for the
+    // mutex.
+    HANDLE quit = CreateEventW(NULL, TRUE, FALSE, L"Local\\plasma-keys-quit");
+    HANDLE mutex = CreateMutexW(NULL, FALSE, L"Local\\plasma-keys");
+    if (!quit || !mutex) {
+        logmsg("CreateEvent/CreateMutex failed: %lu", GetLastError());
+        return 1;
     }
+    if (WaitForSingleObject(mutex, 0) == WAIT_TIMEOUT) {
+        logmsg("taking over from the running helper");
+        SetEvent(quit);
+        if (WaitForSingleObject(mutex, 5000) == WAIT_TIMEOUT) {
+            logmsg("the running helper did not exit");
+            return 1;
+        }
+    }
+    ResetEvent(quit);
 
     WSADATA wsa;
     WSAStartup(MAKEWORD(2, 2), &wsa);
@@ -300,28 +314,40 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show)
     }
     logmsg("started");
 
-    // Message loop (the hook needs it); a timer watches the window.
+    // Message loop (the hook needs it); a timer watches the window, the quit
+    // event hands over to a newer helper. Waits up to 10 minutes for the
+    // first window (msrdc may sit on a security prompt), 10 s once it is gone.
     SetTimer(NULL, 0, 500, NULL);
     BOOL seen = FALSE;
     DWORD lastSeen = GetTickCount();
     MSG msg;
-    while (GetMessageW(&msg, NULL, 0, 0) > 0) {
-        if (msg.message != WM_TIMER) {
-            DispatchMessageW(&msg);
-            continue;
-        }
-        HWND found = NULL;
-        EnumWindows(findPlasma, (LPARAM)&found);
-        if (found) {
-            if (!seen) {
-                logmsg("Plasma window found");
-                bringToFront(found);
-            }
-            seen = TRUE;
-            lastSeen = GetTickCount();
-        } else if (GetTickCount() - lastSeen > (seen ? 10000 : 120000)) {
-            logmsg("no Plasma window, exiting");
+    BOOL done = FALSE;
+    while (!done) {
+        if (MsgWaitForMultipleObjects(1, &quit, FALSE, INFINITE, QS_ALLINPUT) == WAIT_OBJECT_0) {
+            logmsg("a newer helper took over, exiting");
             break;
+        }
+        // Drain the queue: the wait only reports messages that are new.
+        while (!done && PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) {
+            if (msg.message == WM_QUIT) {
+                done = TRUE;
+            } else if (msg.message != WM_TIMER) {
+                DispatchMessageW(&msg);
+            } else {
+                HWND found = NULL;
+                EnumWindows(findPlasma, (LPARAM)&found);
+                if (found) {
+                    if (!seen) {
+                        logmsg("Plasma window found");
+                        bringToFront(found);
+                    }
+                    seen = TRUE;
+                    lastSeen = GetTickCount();
+                } else if (GetTickCount() - lastSeen > (seen ? 10000 : 600000)) {
+                    logmsg("no Plasma window, exiting");
+                    done = TRUE;
+                }
+            }
         }
     }
     UnhookWindowsHookEx(g_hook);
