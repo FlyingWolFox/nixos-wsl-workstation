@@ -145,6 +145,17 @@ let
       ./patches/kwin-qpa-texture-readback.patch
     ];
   });
+  # Xwayland passes X11 windows to KWin in shared memory (-shm, no glamor).
+  # Glamor renders window contents into GBM buffers and needs KWin to take
+  # them as dmabufs, which KWin on d3d12 cannot (its linux-dmabuf global is
+  # empty): every GL-drawn X11 window failed with "Error getting buffer"
+  # (xwl_window_attach_buffer) and never showed content, on the system Mesa
+  # as on mesaGpu (2026-11-07; glxgears 0-3 frames/s, with -shm ~58). X11
+  # apps render on llvmpipe anyway. KWin starts Xwayland by name from PATH.
+  xwaylandShm = pkgs.writeShellScriptBin "Xwayland" ''
+    unset __EGL_VENDOR_LIBRARY_FILENAMES GBM_BACKENDS_PATH GALLIUM_THREAD D3D12_STENCIL_CLEAR_ELIDE D3D12_STENCIL_GUARD
+    exec ${pkgs.xwayland}/bin/Xwayland "$@" -shm
+  '';
   # Probe the Windows GPU once, then start KWin on it (mesaGpu) or on
   # llvmpipe (system Mesa). The probe is eglinfo on Mesa's surfaceless
   # platform with mesaGpu's d3d12 driver, which fails cleanly when
@@ -369,7 +380,7 @@ in
       # the environment before exec, capability or not. With the patched
       # package first on PATH the wrapper is bypassed and the variable
       # survives. Cost: KWin cannot raise its thread priority.
-      PATH = "${lib.getBin kwinGpu}/bin:/run/wrappers/bin:/etc/profiles/per-user/${user}/bin:/run/current-system/sw/bin";
+      PATH = "${lib.getBin kwinGpu}/bin:${xwaylandShm}/bin:/run/wrappers/bin:/etc/profiles/per-user/${user}/bin:/run/current-system/sw/bin";
       # Where libd3d12.so, libd3d12core.so and libdxcore.so live (wsl-lib).
       LD_LIBRARY_PATH = "/run/opengl-driver/lib";
       # GALLIUM_DRIVER is chosen by the ExecStart probe below: "d3d12" when
