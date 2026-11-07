@@ -423,12 +423,13 @@ in
   # System defaults (overridable per user in ~/.config). Animations are on
   # (since 2026-11-07): KWin composites on the GPU and RemoteApp presents from
   # shared memory, so a burst of frames no longer costs llvmpipe and x264 time
-  # (mstsc over TCP still encodes every frame). Blur, background contrast and
-  # translucency stay off until measured: they repaint everything behind a
-  # translucent surface whenever it changes.
+  # (mstsc over TCP still encodes every frame). Blur is on too: measured
+  # 2026-11-07 with a 60 fps window behind the panel, +5-15% of a vCPU in
+  # KWin and the same frame rate; nothing while the content behind it is
+  # still. Background contrast is unsupported on d3d12 (KWin says so) and
+  # translucency (windows see-through while moved) stays off.
   environment.etc."xdg/kwinrc".text = ''
     [Plugins]
-    blurEnabled=false
     contrastEnabled=false
     kwin4_effect_translucencyEnabled=false
   '';
