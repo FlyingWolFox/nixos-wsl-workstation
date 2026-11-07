@@ -63,6 +63,17 @@
   Measuring CPU: guest % varies 2x between identical runs (vCPUs land on P
   or E cores, no PMU in the VM): compare A/B runs interleaved, per frame.
   KWin still paints the scene twice per frame (output plus screencast).
+- **No shader cache on d3d12** (2026-11-07). Mesa's d3d12 driver has no
+  disk cache (st/mesa caches nothing, no GL program binaries, Qt's cache stays
+  empty), the WSL D3D12 runtime has application shader caches disabled, and
+  Intel's driver cache is unreachable. Every Qt Quick scene recompiles through
+  Intel's igc/LLVM-14: KWin's Overview spends ~0.5 s on its first frame and
+  skips its 200 ms animation; the Thumbnail Grid switcher took ~250 ms to
+  appear (Compact/Sidebar ~120 ms, also KSvg lookups over 86 XDG data dirs).
+  Probe (~/rdp-work/psocache, NOTES.md there): GetCachedBlob/CachedPSO works on
+  driver .9150, PSO creation 3-7 ms -> <0.1 ms, main-thread compiler time -85%.
+  Next: a real PSO cache plus Mesa disk cache in pkgs/mesa-d3d12, then
+  re-measure Overview.
 - **/mnt/wslg-shm gone after boot** (2026-11-07): mounted at 17:28:16, then
   WSL's init logged `RemountVirtioFs ... connect port 50004 failed 110` and
   the mount was missing an hour later (a `nixos-rebuild switch` remounted
