@@ -431,7 +431,7 @@ in
   environment.etc."xdg/kwinrc".text = ''
     [Plugins]
     contrastEnabled=false
-    kwin4_effect_translucencyEnabled=true
+    translucencyEnabled=true
   '';
 
   # ---- RDP server ----------------------------------------------------------
