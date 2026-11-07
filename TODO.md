@@ -35,9 +35,9 @@
      fps, no device loss); then decide on `gpuApps` for the session. The test
      switches build as `nix build .#mesa-d3d12-experiments`
      (`GPU_RUN_MESA=<path> gpu-run ...`).
-  2. KWin itself runs the system Mesa, which has LLVM: the same igc/LLVM
-     clash could crash it with some shader. Consider the LLVM-free Mesa for
-     KWin too (it loses the llvmpipe fallback).
+  2. ~~KWin on the LLVM-free Mesa~~ done 2026-11-07: kwinStart probes and
+     runs KWin on mesaGpu (mesaGpuEnv "block", shared with gpu-run); the
+     llvmpipe fallback stays (system Mesa when the probe fails).
   3. Optional: hunt the second threaded race (texture/upload side) so
      threaded mode (2x faster) becomes usable.
   4. Chromium: check GPU rasterization in `--block` mode visually; its GPU
@@ -63,6 +63,12 @@
   Measuring CPU: guest % varies 2x between identical runs (vCPUs land on P
   or E cores, no PMU in the VM): compare A/B runs interleaved, per frame.
   KWin still paints the scene twice per frame (output plus screencast).
+- **/mnt/wslg-shm gone after boot** (2026-11-07): mounted at 17:28:16, then
+  WSL's init logged `RemountVirtioFs ... connect port 50004 failed 110` and
+  the mount was missing an hour later (a `nixos-rebuild switch` remounted
+  it). Without it RemoteApp mode has no shared buffer. Check whether WSL's
+  virtiofs remount takes ours down; maybe a path unit or a check in
+  plasma-rdp.
 - **krdp sometimes hangs on stop** (2026-10-05): after a RemoteApp session
   whose msrdc was killed, systemd killed krdp after its stop timeout and the
   unit stayed failed, so the next Plasma session had no krdp. Suspect the
@@ -154,9 +160,15 @@
     (krdp-keys-side-channel.patch); Meta+Shift+Down minimizes; it also
     brings the window to the front at start. Open: sleep/resume and msrdc
     reconnect untested; Windows Defender may one day dislike an unsigned
-    keyboard hook.
-  - KWin's own Qt Quick windows (Alt+Tab switcher popup, probably OSDs and
-    snap outlines) never appear on d3d12: "QRhiGles2: Failed to make context
+    keyboard hook. plasma-keys.exe gives up when the desktop window is not
+    there yet (2026-11-07: msrdc's first-connection security prompt held the
+    window back, the helper exited, Windows kept Alt+Tab): it should wait
+    for the window, or plasma-rdp-connect should start it later.
+  - ~~KWin's own Qt Quick windows~~ fixed 2026-11-07: KWin on mesaGpu
+    (stencil clear skipped) plus kwin-qpa-texture-readback.patch; the
+    Alt+Tab switcher appears and selects the highlighted window, no TDR on
+    driver .9150. OSDs and snap outlines not checked yet. History: they
+    never appeared on d3d12: "QRhiGles2: Failed to make context
     current" / "Failed to create RHI". The QPA plugin renders internal
     windows into GBM dmabufs imported as textures, which d3d12 cannot import
     (same as the virtual output, kwin-virtual-texture-layer.patch). Without

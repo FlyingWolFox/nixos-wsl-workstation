@@ -44,8 +44,8 @@
 #
 # Applications stay on llvmpipe (gpuApps below): on this machine any GPU
 # write to a stencil buffer removes the D3D12 device, see the note there.
-# KWin is unaffected because it never uses stencil; an effect that did would
-# hit the same bug.
+# KWin's compositing never uses stencil, but its own Qt Quick windows clear
+# it, so KWin runs on mesaGpu, which skips or drops stencil writes.
 #
 # Host-only: the agent VMs have no use for a desktop.
 { config, lib, pkgs, ... }:
@@ -107,10 +107,26 @@ let
   # hangs for 5-15 minutes afterwards, especially when the process exits
   # while the TDR is being handled.
   gpuApps = false;
-  # Mesa for gpu-run: d3d12 + dzn without LLVM, with the stencil workaround
-  # (pkgs/mesa-d3d12.nix). Not used by KWin, which keeps the system Mesa and
-  # with it the llvmpipe fallback.
+  # Mesa for gpu-run and KWin: d3d12 + dzn without LLVM, with the stencil
+  # workaround (pkgs/mesa-d3d12.nix). KWin falls back to the system Mesa
+  # (llvmpipe) when the d3d12 probe fails.
   mesaGpu = pkgs.callPackage ../pkgs/mesa-d3d12.nix { };
+  # The environment that puts a process on mesaGpu (gpu-run, KWin):
+  # libglvnd's EGL vendor file, libgbm's backend, and this Mesa first on
+  # LD_LIBRARY_PATH (libEGL_mesa resolves libgallium through it before its
+  # own runpath; /run/opengl-driver/lib has libd3d12.so and the system Mesa).
+  # Redundant stencil clears are skipped and every remaining stencil write is
+  # dropped (guard "block") or exits the program ("abort"): see gpuApps for
+  # what a stencil write does here. GALLIUM_THREAD=0: threaded contexts
+  # corrupt textures and remove the device with several GL contexts per
+  # process.
+  mesaGpuEnv = guard: ''
+    export GALLIUM_DRIVER=d3d12 GALLIUM_THREAD=0
+    export D3D12_STENCIL_CLEAR_ELIDE=1 D3D12_STENCIL_GUARD=${guard}
+    export __EGL_VENDOR_LIBRARY_FILENAMES=${mesaGpu}/share/glvnd/egl_vendor.d/50_mesa.json
+    export GBM_BACKENDS_PATH=${mesaGpu}/lib/gbm
+    export LD_LIBRARY_PATH=${mesaGpu}/lib:/run/opengl-driver/lib:${pkgs.libglvnd}/lib''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
+  '';
   # KWin with the texture-backed virtual output layer (see the header). A
   # separate package rather than an overlay on kdePackages.kwin, so nothing
   # else in Plasma is rebuilt; only kwin_wayland runs from it.
@@ -123,15 +139,23 @@ let
       ./patches/kwin-screencast-memfd.patch
       # Copy only the damage since a memfd was last filled, not ~9 MB.
       ./patches/kwin-screencast-memfd-damage-copy.patch
+      # KWin's own Qt Quick windows (Alt+Tab switcher, OSDs) render into a
+      # texture read back into shm instead of GBM dmabufs d3d12 cannot import.
+      # Qt Quick clears stencil on their FBO: safe only on mesaGpu (kwinStart).
+      ./patches/kwin-qpa-texture-readback.patch
     ];
   });
-  # Probe the Windows GPU once, then start KWin on it or on llvmpipe. The
-  # probe is eglinfo on Mesa's surfaceless platform with the d3d12 driver,
-  # which fails cleanly when libd3d12.so or the adapter is missing.
+  # Probe the Windows GPU once, then start KWin on it (mesaGpu) or on
+  # llvmpipe (system Mesa). The probe is eglinfo on Mesa's surfaceless
+  # platform with mesaGpu's d3d12 driver, which fails cleanly when
+  # libd3d12.so or the adapter is missing. KWin's compositing never writes
+  # stencil; its own Qt Quick windows (Alt+Tab switcher, OSDs) clear it,
+  # which the workaround skips or drops.
   kwinStart = pkgs.writeShellScript "kwin-wayland-gpu-start" ''
-    if GALLIUM_DRIVER=d3d12 ${pkgs.mesa-demos}/bin/eglinfo -B -p surfaceless 2>/dev/null \
+    if (${mesaGpuEnv "block"}
+        ${pkgs.mesa-demos}/bin/eglinfo -B -p surfaceless 2>/dev/null) \
        | grep -q 'renderer: D3D12'; then
-      export GALLIUM_DRIVER=d3d12
+      ${mesaGpuEnv "block"}
     else
       echo "kwin-wayland-gpu-start: d3d12 probe failed, compositing on llvmpipe" >&2
       export GALLIUM_DRIVER=llvmpipe
@@ -665,16 +689,14 @@ in
         echo "usage: gpu-run [--block|--abort] <command> [args...]" >&2
         exit 2
       fi
-      mesa=''${GPU_RUN_MESA:-${mesaGpu}}
-      export GALLIUM_DRIVER=d3d12 GALLIUM_THREAD=0
-      export D3D12_STENCIL_CLEAR_ELIDE=1 D3D12_STENCIL_GUARD=$guard
-      export __EGL_VENDOR_LIBRARY_FILENAMES=$mesa/share/glvnd/egl_vendor.d/50_mesa.json
-      export GBM_BACKENDS_PATH=$mesa/lib/gbm
-      export VK_DRIVER_FILES=$mesa/share/vulkan/icd.d/dzn_icd.x86_64.json
-      # This Mesa first: libEGL_mesa/libGLX_mesa resolve libgallium through
-      # LD_LIBRARY_PATH before their own runpath, and /run/opengl-driver/lib
-      # (needed for libd3d12.so/libdxcore.so) has the system one.
-      export LD_LIBRARY_PATH=$mesa/lib:/run/opengl-driver/lib:${pkgs.libglvnd}/lib''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
+      ${mesaGpuEnv "$guard"}
+      export VK_DRIVER_FILES=${mesaGpu}/share/vulkan/icd.d/dzn_icd.x86_64.json
+      if [ -n "''${GPU_RUN_MESA:-}" ]; then
+        export __EGL_VENDOR_LIBRARY_FILENAMES=$GPU_RUN_MESA/share/glvnd/egl_vendor.d/50_mesa.json
+        export GBM_BACKENDS_PATH=$GPU_RUN_MESA/lib/gbm
+        export VK_DRIVER_FILES=$GPU_RUN_MESA/share/vulkan/icd.d/dzn_icd.x86_64.json
+        export LD_LIBRARY_PATH=$GPU_RUN_MESA/lib:$LD_LIBRARY_PATH
+      fi
       exec "$@"
     '')
   ];

@@ -1,0 +1,164 @@
+KWin QPA: internal Qt Quick windows on a GPU without usable dmabufs.
+
+KWin's own Qt Quick windows (the Alt+Tab switcher popup, OSDs, outlines)
+render into GBM dmabufs from the window's swapchain, imported as textures.
+Mesa's d3d12 driver cannot import GBM buffers (see
+kwin-virtual-texture-layer.patch), so Qt Quick never got a render target:
+"QRhiGles2: Failed to make context current" / "Failed to create RHI", the
+windows never appeared, and the switcher ran without its popup (selecting
+one window past the highlighted one). When there are no dmabuf formats, or
+a window's dmabuf cannot be allocated or imported, that window switches to
+shared-memory buffers: Qt Quick renders into a plain texture that
+swapBuffers() reads back into the buffer (small windows, a synchronous
+readback is fine).
+
+--- a/src/plugins/qpa/window.h
++++ b/src/plugins/qpa/window.h
+@@ -42,6 +42,9 @@
+ 
+     InternalWindow *internalWindow() const;
+     Swapchain *swapchain(const std::shared_ptr<EglContext> &context, const QHash<uint32_t, QList<uint64_t>> &formats);
++    /// GL rendering into dmabufs failed (import): from now on render into a
++    /// texture read back into shared memory (see EGLPlatformContext).
++    void useReadback();
+ 
+ private:
+     void map();
+@@ -50,6 +53,7 @@
+     QSurfaceFormat m_format;
+     QPointer<InternalWindow> m_handle;
+     std::unique_ptr<Swapchain> m_swapchain;
++    bool m_readback = false;
+     std::weak_ptr<EglContext> m_eglContext;
+     quint32 m_windowId;
+     qreal m_scale = 1;
+--- a/src/plugins/qpa/window.cpp
++++ b/src/plugins/qpa/window.cpp
+@@ -47,19 +47,36 @@
+ {
+     const QSize nativeSize = geometry().size() * devicePixelRatio();
+     const bool software = window()->surfaceType() == QSurface::RasterSurface; // RasterGLSurface is unsupported by us
++    // No dmabuf formats (Mesa's d3d12 driver can neither answer format
++    // queries nor import GBM buffers): GL windows render into a plain texture
++    // that EGLPlatformContext reads back into shared-memory buffers.
++    const bool readback = !software && (m_readback || formats.isEmpty());
+     if (!m_swapchain || m_swapchain->size() != nativeSize
+-        || !formats.contains(m_swapchain->format())
+-        || m_swapchain->modifiers() != formats[m_swapchain->format()]
++        || (!readback && (!formats.contains(m_swapchain->format()) || m_swapchain->modifiers() != formats[m_swapchain->format()]))
+         || (!software && m_eglContext.lock() != context)) {
+ 
+         GraphicsBufferAllocator *allocator;
+-        if (software) {
++        if (software || readback) {
+             static ShmGraphicsBufferAllocator shmAllocator;
+             allocator = &shmAllocator;
+         } else {
+             allocator = Compositor::self()->backend()->drmDevice()->allocator();
+         }
+ 
++        if (readback) {
++            const auto options = GraphicsBufferOptions{
++                .size = nativeSize,
++                .format = DRM_FORMAT_ARGB8888,
++                .modifiers = {},
++                .software = true,
++            };
++            if (auto buffer = allocator->allocate(options)) {
++                m_swapchain = std::make_unique<Swapchain>(allocator, options, buffer);
++                m_eglContext = context;
++            }
++            return m_swapchain.get();
++        }
++
+         for (auto it = formats.begin(); it != formats.end(); it++) {
+             if (auto info = FormatInfo::get(it.key()); info && info->bitsPerColor == 8 && info->alphaBits == 8) {
+                 const auto options = GraphicsBufferOptions{
+@@ -81,6 +98,12 @@
+     return m_swapchain.get();
+ }
+ 
++void Window::useReadback()
++{
++    m_readback = true;
++    m_swapchain.reset();
++}
++
+ void Window::invalidateSurface()
+ {
+     m_swapchain.reset();
+--- a/src/plugins/qpa/eglplatformcontext.cpp
++++ b/src/plugins/qpa/eglplatformcontext.cpp
+@@ -80,11 +80,22 @@
+     if (surface->surface()->surfaceClass() == QSurface::Window) {
+         Window *window = static_cast<Window *>(surface);
+         Swapchain *swapchain = window->swapchain(m_eglContext, m_eglDisplay->nonExternalOnlySupportedDrmFormats());
+-        if (!swapchain) {
+-            return false;
++        GraphicsBuffer *buffer = swapchain ? swapchain->acquire() : nullptr;
++        // No dmabuf (allocation failed) or one the driver cannot import (Mesa
++        // d3d12): switch the window to texture readback and start over with a
++        // shared-memory buffer.
++        bool readback = !buffer;
++        if (buffer) {
++            if (const auto dmabuf = buffer->dmabufAttributes(); dmabuf && m_renderTargets.find(buffer) == m_renderTargets.end()) {
++                readback = !m_eglContext->importDmaBufAsTexture(*dmabuf);
++            }
++        }
++        if (readback && window->window()->surfaceType() != QSurface::RasterSurface) {
++            qCDebug(KWIN_QPA) << "no usable dmabuf, rendering internal window into a texture";
++            window->useReadback();
++            swapchain = window->swapchain(m_eglContext, m_eglDisplay->nonExternalOnlySupportedDrmFormats());
++            buffer = swapchain ? swapchain->acquire() : nullptr;
+         }
+-
+-        GraphicsBuffer *buffer = swapchain->acquire();
+         if (!buffer) {
+             return false;
+         }
+@@ -93,7 +104,14 @@
+         if (it != m_renderTargets.end()) {
+             m_current = it->second;
+         } else {
+-            std::shared_ptr<GLTexture> texture = m_eglContext->importDmaBufAsTexture(*buffer->dmabufAttributes());
++            std::shared_ptr<GLTexture> texture;
++            if (const auto dmabuf = buffer->dmabufAttributes()) {
++                texture = m_eglContext->importDmaBufAsTexture(*dmabuf);
++            } else {
++                // Shared-memory buffer (see Window::swapchain): render into a
++                // texture, swapBuffers() reads it back into the buffer.
++                texture = GLTexture::allocate(GL_RGBA8, buffer->size());
++            }
+             if (!texture) {
+                 return false;
+             }
+@@ -157,7 +175,28 @@
+             return;
+         }
+ 
+-        glFlush(); // We need to flush pending rendering commands manually
++        if (m_current->buffer->shmAttributes()) {
++            // Texture-backed window: copy the frame into the shared-memory
++            // buffer. Rows stay bottom-up, as in a dmabuf (FlipY below).
++            const GraphicsBuffer::Map map = m_current->buffer->map(GraphicsBuffer::Write);
++            if (map.data) {
++                const QSize size = m_current->buffer->size();
++                glBindFramebuffer(GL_FRAMEBUFFER, m_current->fbo->handle());
++                glPixelStorei(GL_PACK_ALIGNMENT, 4);
++                if (m_eglContext->isOpenGLES()) {
++                    glReadPixels(0, 0, size.width(), size.height(), GL_RGBA, GL_UNSIGNED_BYTE, map.data);
++                    auto *pixels = static_cast<uint8_t *>(map.data);
++                    for (qsizetype i = 0; i < qsizetype(size.width()) * size.height(); ++i) {
++                        std::swap(pixels[i * 4], pixels[i * 4 + 2]);
++                    }
++                } else {
++                    glReadPixels(0, 0, size.width(), size.height(), GL_BGRA, GL_UNSIGNED_BYTE, map.data);
++                }
++                m_current->buffer->unmap();
++            }
++        } else {
++            glFlush(); // We need to flush pending rendering commands manually
++        }
+ 
+         internalWindow->present(InternalWindowFrame{
+             .buffer = m_current->buffer,
