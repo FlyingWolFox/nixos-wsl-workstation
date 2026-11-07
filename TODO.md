@@ -77,6 +77,20 @@
   glmark2 17.8 ms -> 1.2 ms of PSO creation, KWin's first Overview frame
   ~0.4 s -> <50 ms. Overview still had no animation: /etc/xdg/kdeglobals sets
   AnimationDurationFactor=0 (plasma-rdp.nix, from the llvmpipe/H.264 days).
+- **Full-screen animations at ~50 fps** (2026-11-07). KWin renders a clean
+  60 Hz (perf CSV), its screencast never lacked a buffer nor waited on a
+  readback (instrumented plugin, ~/rdp-work/kwin-screencast-instr.patch),
+  but krdp presents full-screen frames every 19-20 ms: per 9 MB frame
+  kpipewire copies memfd -> packet (main thread), then the video thread
+  copies packet -> rect buffers (sendRawUpdate) and rects -> section with
+  alpha set (SharedWindow::present, a per-pixel `| 0xff000000` loop), then
+  waits ~3 ms for msrdc's ack. perf: memmove 47%, present 33% of krdp.
+  50 fps on a 60 Hz panel judders. Fix: one copy memfd -> section
+  (maybe plain memcpy if KWin sends opaque BGRA), and two shared buffers so
+  the ack overlaps the next copy. Separately, the first animations after a
+  connect start with 55-61 ms gaps. Also: restarting plasma-rdp-server alone
+  now crashes krdp on connect (KWin refuses zkde_screencast to it); restart
+  the whole session instead.
 - **/mnt/wslg-shm gone after boot** (2026-11-07): mounted at 17:28:16, then
   WSL's init logged `RemountVirtioFs ... connect port 50004 failed 110` and
   the mount was missing an hour later (a `nixos-rebuild switch` remounted
