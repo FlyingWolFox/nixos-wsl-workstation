@@ -426,12 +426,12 @@ in
   # (mstsc over TCP still encodes every frame). Blur is on too: measured
   # 2026-11-07 with a 60 fps window behind the panel, +5-15% of a vCPU in
   # KWin and the same frame rate; nothing while the content behind it is
-  # still. Background contrast is unsupported on d3d12 (KWin says so) and
-  # translucency (windows see-through while moved) stays off.
+  # still. Translucency (windows see-through while moved) is on as well.
+  # Background contrast is unsupported on d3d12 (KWin says so).
   environment.etc."xdg/kwinrc".text = ''
     [Plugins]
     contrastEnabled=false
-    kwin4_effect_translucencyEnabled=false
+    kwin4_effect_translucencyEnabled=true
   '';
 
   # ---- RDP server ----------------------------------------------------------
