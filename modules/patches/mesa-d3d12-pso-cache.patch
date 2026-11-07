@@ -1,0 +1,369 @@
+Mesa d3d12: disk cache and pipeline state cache.
+
+Nothing on WSL caches compiled shaders: the d3d12 driver had no disk cache
+(so st/mesa cached nothing and GL program binaries, which Qt's shader cache
+needs, were unavailable), the D3D12 runtime there has application shader
+caches disabled, and the GPU driver's own cache is unreachable. Every
+pipeline state was compiled again by the driver (Intel igc/LLVM, 3-7 ms
+each), in every process: KWin's Overview spent ~0.5 s on its first frame
+and skipped its opening animation.
+
+- The screen creates a Mesa disk cache per adapter and driver version and
+  returns it from get_disk_shader_cache (st/mesa shader cache, program
+  binaries).
+- Pipeline states (graphics and compute) are created through it: the key is
+  the final description (shader bytecode, blend/depth-stencil/rasterizer
+  state, input layout, formats, samples...) plus the root signature key;
+  GetCachedBlob() is stored after a compile and passed back as CachedPSO.
+  A rejected blob is replaced by a fresh compile. Stream output PSOs are
+  not cached. D3D12_PSO_CACHE_DEBUG=1 logs hits, misses and times.
+
+Measured (Intel graphics, driver 32.0.101.9150): PSO creation 3-7 ms ->
+under 0.1 ms; main-thread compiler time -85%. MESA_SHADER_CACHE_DISABLE=1
+turns both off.
+
+
+index 7dab6a2..097b579 100644
+--- a/src/gallium/drivers/d3d12/d3d12_pipeline_state.cpp
++++ b/src/gallium/drivers/d3d12/d3d12_pipeline_state.cpp
+@@ -33,11 +33,15 @@
+ #include "d3d12_compiler.h"
+ #include "d3d12_context.h"
+ #include "d3d12_screen.h"
++#include "d3d12_root_signature.h"
+ #ifndef _GAMING_XBOX
+ #include <directx/d3dx12_pipeline_state_stream.h>
+ #endif
+ 
+ #include "util/hash_table.h"
++#include "util/disk_cache.h"
++#include "util/mesa-blake3.h"
++#include "util/os_time.h"
+ #include "util/set.h"
+ #include "util/u_memory.h"
+ #include "util/u_prim.h"
+@@ -286,6 +290,90 @@ copy_input_attribs(const D3D12_INPUT_ELEMENT_DESC *ves_elements, D3D12_INPUT_ELE
+    }
+ }
+ 
++
++/* Pipeline state cache. Nothing on WSL caches compiled shaders (the D3D12
++ * runtime there has application shader caches disabled and the GPU driver's
++ * own cache is unreachable), so every pipeline state is compiled again by the
++ * driver, several ms each, in every process. Cached pipeline states
++ * (GetCachedBlob / CachedPSO) carry the driver's compiled code; they are kept
++ * in the screen's disk cache, keyed by everything in the description plus the
++ * root signature key (the cache itself is per adapter and driver build).
++ * A blob the driver rejects is replaced by a fresh compile.
++ * D3D12_PSO_CACHE_DEBUG=1 logs hits, misses and creation times. */
++struct pso_cache_key {
++   blake3_hasher hasher;
++};
++
++static bool
++pso_cache_debug(void)
++{
++   static int debug = -1;
++   if (debug < 0)
++      debug = getenv("D3D12_PSO_CACHE_DEBUG") != NULL;
++   return debug;
++}
++
++static void
++pso_key_add(struct pso_cache_key *k, const void *data, size_t size)
++{
++   _mesa_blake3_update(&k->hasher, &size, sizeof(size));
++   if (size)
++      _mesa_blake3_update(&k->hasher, data, size);
++}
++
++static void
++pso_key_add_bytecode(struct pso_cache_key *k, const D3D12_SHADER_BYTECODE &bc)
++{
++   pso_key_add(k, bc.pShaderBytecode, bc.pShaderBytecode ? bc.BytecodeLength : 0);
++}
++
++/* Creates the pipeline state with create(cached_blob, size), through the
++ * cache when there is one. */
++template <typename Create>
++static ID3D12PipelineState *
++create_cached_pso(struct d3d12_screen *screen, struct pso_cache_key *k, bool cacheable, Create create)
++{
++   struct disk_cache *cache = cacheable ? screen->disk_cache : NULL;
++   cache_key key;
++   void *blob = NULL;
++   size_t blob_size = 0;
++   if (cache) {
++      blake3_hash hash;
++      _mesa_blake3_final(&k->hasher, hash);
++      disk_cache_compute_key(cache, hash, sizeof(hash), key);
++      blob = disk_cache_get(cache, key, &blob_size);
++   }
++
++   int64_t start = pso_cache_debug() ? os_time_get_nano() : 0;
++   ID3D12PipelineState *pso = NULL;
++   HRESULT hr = E_FAIL;
++   bool hit = false;
++   if (blob) {
++      hr = create(blob, blob_size, &pso);
++      hit = SUCCEEDED(hr);
++      if (!hit && pso_cache_debug())
++         fprintf(stderr, "d3d12 pso cache: blob rejected (0x%08x), compiling\n", (unsigned)hr);
++      free(blob);
++   }
++   if (!hit) {
++      hr = create(NULL, 0, &pso);
++      if (FAILED(hr))
++         return NULL;
++      if (cache) {
++         ID3DBlob *cached = NULL;
++         if (SUCCEEDED(pso->GetCachedBlob(&cached)) && cached) {
++            if (cached->GetBufferSize())
++               disk_cache_put(cache, key, cached->GetBufferPointer(), cached->GetBufferSize(), NULL);
++            cached->Release();
++         }
++      }
++   }
++   if (pso_cache_debug())
++      fprintf(stderr, "d3d12 pso cache: %s %.2f ms\n", !cache ? "uncached" : hit ? "hit" : "miss",
++              (os_time_get_nano() - start) / 1e6);
++   return pso;
++}
++
+ static ID3D12PipelineState *
+ create_gfx_pipeline_state(struct d3d12_context *ctx)
+ {
+@@ -407,29 +495,60 @@ create_gfx_pipeline_state(struct d3d12_context *ctx)
+ 
+    pso_desc.Flags = D3D12_PIPELINE_STATE_FLAG_NONE;
+ 
+-   ID3D12PipelineState *ret;
+-
+-   HRESULT hr;
+-   if (screen->opts14.IndependentFrontAndBackStencilRefMaskSupported) {
+-      D3D12_PIPELINE_STATE_STREAM_DESC pso_stream_desc{
+-          sizeof(pso_desc),
+-          &pso_desc
+-      };
+-
+-      if (FAILED(hr = screen->dev->CreatePipelineState(&pso_stream_desc,
+-                                                       IID_PPV_ARGS(&ret)))) {
+-         std::_Exit(hr);
+-         return NULL;
+-      }
+-   } 
+-   else {
+-      D3D12_GRAPHICS_PIPELINE_STATE_DESC v0desc = pso_desc.GraphicsDescV0();
+-      if (FAILED(hr = screen->dev->CreateGraphicsPipelineState(&v0desc,
+-                                                               IID_PPV_ARGS(&ret)))) {
+-         std::_Exit(hr);
+-         return NULL;
+-      }
++   /* Key: the final description (pointers replaced by what they point to)
++    * and the root signature key. Stream output is not cached. */
++   struct pso_cache_key k;
++   _mesa_blake3_init(&k.hasher);
++   const char tag[] = "gfx1";
++   pso_key_add(&k, tag, sizeof(tag));
++   pso_key_add_bytecode(&k, pso_desc.VS);
++   pso_key_add_bytecode(&k, pso_desc.HS);
++   pso_key_add_bytecode(&k, pso_desc.DS);
++   pso_key_add_bytecode(&k, pso_desc.GS);
++   pso_key_add_bytecode(&k, pso_desc.PS);
++   struct d3d12_root_signature_key root_key;
++   d3d12_get_root_signature_key(ctx, false, &root_key);
++   pso_key_add(&k, &root_key, sizeof(root_key));
++   pso_key_add(&k, &blend_state, sizeof(blend_state));
++   const d3d12_depth_stencil_desc_type &zsa_desc = (d3d12_depth_stencil_desc_type &)pso_desc.DepthStencilState;
++   pso_key_add(&k, &zsa_desc, sizeof(zsa_desc));
++   pso_key_add(&k, &rast, sizeof(rast));
++   for (unsigned i = 0; i < input_layout.NumElements; i++) {
++      D3D12_INPUT_ELEMENT_DESC e = input_layout.pInputElementDescs[i];
++      pso_key_add(&k, e.SemanticName, strlen(e.SemanticName));
++      e.SemanticName = NULL;
++      pso_key_add(&k, &e, sizeof(e));
+    }
++   const UINT sample_mask = pso_desc.SampleMask;
++   const D3D12_INDEX_BUFFER_STRIP_CUT_VALUE strip_cut = pso_desc.IBStripCutValue;
++   const D3D12_PRIMITIVE_TOPOLOGY_TYPE topology = pso_desc.PrimitiveTopologyType;
++   const DXGI_FORMAT dsv_format = pso_desc.DSVFormat;
++   pso_key_add(&k, &sample_mask, sizeof(sample_mask));
++   pso_key_add(&k, &strip_cut, sizeof(strip_cut));
++   pso_key_add(&k, &topology, sizeof(topology));
++   pso_key_add(&k, &render_targets, sizeof(render_targets));
++   pso_key_add(&k, &dsv_format, sizeof(dsv_format));
++   pso_key_add(&k, &samples, sizeof(samples));
++   const bool use_stream = screen->opts14.IndependentFrontAndBackStencilRefMaskSupported;
++   pso_key_add(&k, &use_stream, sizeof(use_stream));
++
++   ID3D12PipelineState *ret = create_cached_pso(screen, &k, num_entries == 0,
++      [&](const void *blob, size_t size, ID3D12PipelineState **pso) {
++         cached_pso.pCachedBlob = blob;
++         cached_pso.CachedBlobSizeInBytes = size;
++         pso_desc.CachedPSO = cached_pso;
++         if (use_stream) {
++            D3D12_PIPELINE_STATE_STREAM_DESC pso_stream_desc{
++                sizeof(pso_desc),
++                &pso_desc
++            };
++            return screen->dev->CreatePipelineState(&pso_stream_desc, IID_PPV_ARGS(pso));
++         }
++         D3D12_GRAPHICS_PIPELINE_STATE_DESC v0desc = pso_desc.GraphicsDescV0();
++         return screen->dev->CreateGraphicsPipelineState(&v0desc, IID_PPV_ARGS(pso));
++      });
++   if (!ret)
++      std::_Exit(E_FAIL);
+ 
+    return ret;
+ }
+@@ -551,9 +670,22 @@ create_compute_pipeline_state(struct d3d12_context *ctx)
+ 
+    pso_desc.Flags = D3D12_PIPELINE_STATE_FLAG_NONE;
+ 
+-   ID3D12PipelineState *ret;
+-   if (FAILED(screen->dev->CreateComputePipelineState(&pso_desc,
+-                                                      IID_PPV_ARGS(&ret)))) {
++   struct pso_cache_key k;
++   _mesa_blake3_init(&k.hasher);
++   const char tag[] = "cs1";
++   pso_key_add(&k, tag, sizeof(tag));
++   pso_key_add_bytecode(&k, pso_desc.CS);
++   struct d3d12_root_signature_key root_key;
++   d3d12_get_root_signature_key(ctx, true, &root_key);
++   pso_key_add(&k, &root_key, sizeof(root_key));
++
++   ID3D12PipelineState *ret = create_cached_pso(screen, &k, true,
++      [&](const void *blob, size_t size, ID3D12PipelineState **pso) {
++         pso_desc.CachedPSO.pCachedBlob = blob;
++         pso_desc.CachedPSO.CachedBlobSizeInBytes = size;
++         return screen->dev->CreateComputePipelineState(&pso_desc, IID_PPV_ARGS(pso));
++      });
++   if (!ret) {
+       debug_printf("D3D12: CreateComputePipelineState failed!\n");
+       return NULL;
+    }
+
+index bfa4459..4db4870 100644
+--- a/src/gallium/drivers/d3d12/d3d12_root_signature.cpp
++++ b/src/gallium/drivers/d3d12/d3d12_root_signature.cpp
+@@ -267,6 +267,13 @@ fill_key(struct d3d12_context *ctx, struct d3d12_root_signature_key *key, bool c
+    }
+ }
+ 
++void
++d3d12_get_root_signature_key(struct d3d12_context *ctx, bool compute,
++                             struct d3d12_root_signature_key *key)
++{
++   fill_key(ctx, key, compute);
++}
++
+ ID3D12RootSignature *
+ d3d12_get_root_signature(struct d3d12_context *ctx, bool compute)
+ {
+
+index 82027af..eb79e29 100644
+--- a/src/gallium/drivers/d3d12/d3d12_root_signature.h
++++ b/src/gallium/drivers/d3d12/d3d12_root_signature.h
+@@ -49,4 +49,10 @@ d3d12_root_signature_cache_destroy(struct d3d12_context *ctx);
+ ID3D12RootSignature *
+ d3d12_get_root_signature(struct d3d12_context *ctx, bool compute);
+ 
++/* The key the current root signature was made from (it is a pure function of
++ * the key), for pipeline state cache keys. */
++void
++d3d12_get_root_signature_key(struct d3d12_context *ctx, bool compute,
++                             struct d3d12_root_signature_key *key);
++
+ #endif
+
+index ae3c49a..d8df2fe 100644
+--- a/src/gallium/drivers/d3d12/d3d12_screen.cpp
++++ b/src/gallium/drivers/d3d12/d3d12_screen.cpp
+@@ -51,6 +51,7 @@
+ #include "frontend/sw_winsys.h"
+ 
+ #include "git_sha1.h"
++#include "util/disk_cache.h"
+ 
+ #ifndef _GAMING_XBOX
+ #include <directx/d3d12sdklayers.h>
+@@ -667,9 +668,40 @@ d3d12_deinit_screen(struct d3d12_screen *screen)
+    }
+ }
+ 
++static struct disk_cache *
++d3d12_get_disk_shader_cache(struct pipe_screen *pscreen)
++{
++   return d3d12_screen(pscreen)->disk_cache;
++}
++
++/* One cache per adapter and driver build: the cached pipeline states hold the
++ * driver's compiled code, so a driver update must start a fresh cache (the
++ * driver would also reject old blobs, but they would never be replaced). */
++static void
++d3d12_init_disk_cache(struct d3d12_screen *screen)
++{
++#ifdef ENABLE_SHADER_CACHE
++   blake3_hasher ctx;
++   _mesa_blake3_init(&ctx);
++   if (!disk_cache_get_function_identifier((void *)d3d12_init_disk_cache, &ctx))
++      return;
++   _mesa_blake3_update(&ctx, &screen->vendor_id, sizeof(screen->vendor_id));
++   _mesa_blake3_update(&ctx, &screen->device_id, sizeof(screen->device_id));
++   _mesa_blake3_update(&ctx, &screen->driver_version, sizeof(screen->driver_version));
++   blake3_hash hash;
++   _mesa_blake3_final(&ctx, hash);
++   char id[BLAKE3_HEX_LEN];
++   _mesa_blake3_format(id, hash);
++   char name[32];
++   snprintf(name, sizeof(name), "d3d12_%04x_%04x", screen->vendor_id, screen->device_id);
++   screen->disk_cache = disk_cache_create(name, id, 0);
++#endif
++}
++
+ void
+ d3d12_destroy_screen(struct d3d12_screen *screen)
+ {
++   disk_cache_destroy(screen->disk_cache);
+    slab_destroy_parent(&screen->transfer_pool);
+    mtx_destroy(&screen->submit_mutex);
+    mtx_destroy(&screen->descriptor_pool_mutex);
+@@ -1343,6 +1375,7 @@ d3d12_init_screen_base(struct d3d12_screen *screen, struct sw_winsys *winsys, LU
+    screen->base.fence_get_win32_event = d3d12_fence_get_win32_event;
+ #endif
+    screen->base.query_memory_info = d3d12_query_memory_info;
++   screen->base.get_disk_shader_cache = d3d12_get_disk_shader_cache;
+ 
+    screen->d3d12_mod = util_dl_open(
+       UTIL_DL_PREFIX
+@@ -1790,6 +1823,7 @@ d3d12_init_screen(struct d3d12_screen *screen, IUnknown *adapter)
+    d3d12_init_shader_caps(screen);
+    d3d12_init_compute_caps(screen);
+    d3d12_init_screen_caps(screen);
++   d3d12_init_disk_cache(screen);
+ 
+    return true;
+ }
+
+index 4b99977..517907c 100644
+--- a/src/gallium/drivers/d3d12/d3d12_screen.h
++++ b/src/gallium/drivers/d3d12/d3d12_screen.h
+@@ -39,6 +39,7 @@
+ 
+ #include "d3d12_common.h"
+ 
++struct disk_cache;
+ struct pb_manager;
+ struct util_dl_library;
+ 
+@@ -150,6 +151,10 @@ struct d3d12_screen {
+    uint32_t subsys_id;
+    uint32_t revision;
+    uint64_t driver_version;
++   /* Mesa's on-disk cache: st/mesa's shader cache and GL program binaries,
++    * plus compiled pipeline states (d3d12_pipeline_state.cpp). NULL when
++    * disabled (MESA_SHADER_CACHE_DISABLE). */
++   struct disk_cache *disk_cache;
+    uint64_t memory_device_size_megabytes;
+    uint64_t memory_system_size_megabytes;
+    float timestamp_multiplier;

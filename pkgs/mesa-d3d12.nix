@@ -1,6 +1,6 @@
 # Mesa for applications on the Windows GPU (modules/plasma-rdp.nix, gpu-run):
 # d3d12 (GL) and dzn (Vulkan) only, built without LLVM, with the stencil
-# workaround. Not a system Mesa: gpu-run puts it ahead of /run/opengl-driver
+# workaround and a shader/pipeline state cache. Not a system Mesa: gpu-run puts it ahead of /run/opengl-driver
 # per process.
 #
 # Without LLVM because Intel's guest shader compiler (libigc.so, loaded by the
@@ -24,6 +24,9 @@
     ../modules/patches/mesa-d3d12-atomic-state-mask.patch
     ../modules/patches/mesa-d3d12-tracelog.patch
     ../modules/patches/mesa-d3d12-stencil-workaround.patch
+    # Disk cache and cached pipeline states: nothing else caches compiled
+    # shaders under WSL (see the patch header).
+    ../modules/patches/mesa-d3d12-pso-cache.patch
   ] ++ lib.optional experiments ../modules/patches/mesa-d3d12-experiment-switches.patch;
 
   # Later -D options override nixpkgs' earlier ones (same set the dev tree

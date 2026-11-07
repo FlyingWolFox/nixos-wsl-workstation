@@ -72,8 +72,11 @@
   appear (Compact/Sidebar ~120 ms, also KSvg lookups over 86 XDG data dirs).
   Probe (~/rdp-work/psocache, NOTES.md there): GetCachedBlob/CachedPSO works on
   driver .9150, PSO creation 3-7 ms -> <0.1 ms, main-thread compiler time -85%.
-  Next: a real PSO cache plus Mesa disk cache in pkgs/mesa-d3d12, then
-  re-measure Overview.
+  Done 2026-11-07: mesa-d3d12-pso-cache.patch (Mesa disk cache per adapter
+  and driver version, cached graphics/compute PSOs, D3D12_PSO_CACHE_DEBUG=1);
+  glmark2 17.8 ms -> 1.2 ms of PSO creation, KWin's first Overview frame
+  ~0.4 s -> <50 ms. Overview still had no animation: /etc/xdg/kdeglobals sets
+  AnimationDurationFactor=0 (plasma-rdp.nix, from the llvmpipe/H.264 days).
 - **/mnt/wslg-shm gone after boot** (2026-11-07): mounted at 17:28:16, then
   WSL's init logged `RemountVirtioFs ... connect port 50004 failed 110` and
   the mount was missing an hour later (a `nixos-rebuild switch` remounted
