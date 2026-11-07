@@ -187,7 +187,7 @@
     it (`raw rect` debug lines in ~/rdp-work/copies' stats build) and find
     which item repaints if it comes back.
 
-  4. GPU encode, investigated 2026-10-04 (driver .9033, Mesa 26.1.8; tools,
+  4. GPU encode, investigated 2026-10-04 (driver .9033; unchanged on .9150 2026-11-07, Mesa 26.1.8; tools,
   debug patch and notes in ~/rdp-work/vaapi): VA-API needs
   `GALLIUM_DRIVER=d3d12` to initialise on the vgem node. Three separate
   problems: (a) the encoder runs and writes the bitstream, but Intel's WSL
