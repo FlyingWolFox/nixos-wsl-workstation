@@ -1,0 +1,165 @@
+kpipewire: a raw frame sink, for consumers that keep their own picture.
+
+PipeWireBaseEncodedStream::setRawFrameSink(): with the Raw encoder
+(kpipewire-raw-frames.patch), every frame that passes the frame rate limit
+is first offered to the sink, on the produce thread, as a view of the whole
+picture in the PipeWire buffer (size, data, stride) plus the damage since the
+last frame the sink took (everything when unknown). A frame the sink takes
+produces no packet; the others are packed as before with the same pending
+damage. krdp's shared-memory window (krdp-shm-single-copy.patch) copies
+straight out of the buffer this way: one copy per frame instead of memfd ->
+packet -> shadow -> section. Applies after kpipewire-raw-pooled-packets.patch.
+
+diff --git a/src/encoder.cpp b/src/encoder.cpp
+index e1a7943..035c635 100644
+--- a/src/encoder.cpp
++++ b/src/encoder.cpp
+@@ -273,6 +273,35 @@ void RawVideoEncoder::noteFrame(const PipeWireFrame &frame)
+     }
+ }
+ 
++bool RawVideoEncoder::offerToSink(const PipeWireFrame &frame)
++{
++    const auto &sink = m_produce->m_rawFrameSink;
++    if (!sink || !frame.dataFrame || frame.dmabuf) {
++        return false;
++    }
++    const auto format = frame.dataFrame->format;
++    if (format != SPA_VIDEO_FORMAT_BGRx && format != SPA_VIDEO_FORMAT_BGRA) {
++        return false;
++    }
++    const QSize size = frame.dataFrame->size;
++    const QRect bounds(QPoint(0, 0), size);
++    if (size != m_size) {
++        m_size = size;
++        m_needFull = true;
++    }
++    PipeWireBaseEncodedStream::RawFrame raw;
++    raw.size = size;
++    raw.data = static_cast<const uchar *>(frame.dataFrame->data);
++    raw.stride = frame.dataFrame->stride;
++    raw.damage = m_needFull ? QRegion(bounds) : (m_pendingDamage & bounds);
++    if (!sink(raw)) {
++        return false; // packed by filterFrame() with the same pending damage
++    }
++    m_needFull = false;
++    m_pendingDamage = QRegion();
++    return true;
++}
++
+ bool RawVideoEncoder::filterFrame(const PipeWireFrame &frame)
+ {
+     if (!frame.dataFrame || frame.dmabuf) {
+diff --git a/src/encoder_p.h b/src/encoder_p.h
+index 082e7d2..7c4d5f0 100644
+--- a/src/encoder_p.h
++++ b/src/encoder_p.h
+@@ -187,6 +187,8 @@ public:
+     }
+     /// Every received frame, also the ones dropped before filterFrame().
+     void noteFrame(const PipeWireFrame &frame);
++    /// Hand the frame to the produce's raw frame sink, if any; true if taken.
++    bool offerToSink(const PipeWireFrame &frame);
+ 
+ protected:
+     int percentageToAbsoluteQuality(const std::optional<quint8> &) override
+diff --git a/src/pipewirebaseencodedstream.cpp b/src/pipewirebaseencodedstream.cpp
+index c0581cc..deaa70f 100644
+--- a/src/pipewirebaseencodedstream.cpp
++++ b/src/pipewirebaseencodedstream.cpp
+@@ -33,6 +33,7 @@ struct PipeWireEncodedStreamPrivate {
+     PipeWireBaseEncodedStream::EncodingPreference m_encodingPreference;
+     PipeWireBaseEncodedStream::State m_state = PipeWireBaseEncodedStream::Idle;
+     PipeWireBaseEncodedStream::ColorRange m_colorRange = PipeWireBaseEncodedStream::ColorRange::Limited;
++    PipeWireBaseEncodedStream::RawFrameSink m_rawFrameSink;
+ 
+     std::unique_ptr<QThread> m_produceThread;
+     std::unique_ptr<PipeWireProduce> m_produce;
+@@ -172,6 +173,7 @@ void PipeWireBaseEncodedStream::start()
+     d->m_produce->setMaxPendingFrames(d->m_maxPendingFrames);
+     d->m_produce->setEncodingPreference(d->m_encodingPreference);
+     d->m_produce->setColorRange(d->m_colorRange);
++    d->m_produce->m_rawFrameSink = d->m_rawFrameSink;
+     d->m_produce->moveToThread(d->m_produceThread.get());
+     d->m_produceThread->start();
+     QMetaObject::invokeMethod(d->m_produce.get(), &PipeWireProduce::initialize, Qt::QueuedConnection);
+@@ -320,4 +322,9 @@ uint PipeWireBaseEncodedStream::fd() const
+     return d->m_fd.value_or(0);
+ }
+ 
++void PipeWireBaseEncodedStream::setRawFrameSink(RawFrameSink sink)
++{
++    d->m_rawFrameSink = std::move(sink);
++}
++
+ #include "moc_pipewirebaseencodedstream.cpp"
+diff --git a/src/pipewirebaseencodedstream.h b/src/pipewirebaseencodedstream.h
+index a5de38c..e259b47 100644
+--- a/src/pipewirebaseencodedstream.h
++++ b/src/pipewirebaseencodedstream.h
+@@ -7,6 +7,10 @@
+ #pragma once
+ 
+ #include <QObject>
++#include <QRegion>
++#include <QSize>
++
++#include <functional>
+ 
+ #include <kpipewire_export.h>
+ 
+@@ -159,6 +163,26 @@ public:
+     Q_ENUM(ColorRange)
+     void setColorRange(ColorRange colorRange);
+ 
++    /// A frame for the raw frame sink: the whole picture, BGRx or BGRA, in
++    /// the PipeWire buffer (valid only during the call), and what changed
++    /// since the last frame the sink took (everything when unknown).
++    struct RawFrame {
++        QSize size;
++        const uchar *data = nullptr;
++        int stride = 0;
++        QRegion damage;
++    };
++    /// Called on the stream's thread; return true if the frame was taken.
++    using RawFrameSink = std::function<bool(const RawFrame &frame)>;
++    /**
++     * Raw encoder only: offer every frame that passes the frame rate limit
++     * to \p sink before a packet is made of it. Frames the sink takes produce
++     * no packet; the others are packed as usual. Lets a consumer that keeps
++     * its own copy of the picture (krdp's shared-memory window) copy straight
++     * out of the PipeWire buffer. Set before the stream starts.
++     */
++    void setRawFrameSink(RawFrameSink sink);
++
+ Q_SIGNALS:
+     void activeChanged(bool active);
+     void nodeIdChanged(uint nodeId);
+diff --git a/src/pipewireproduce.cpp b/src/pipewireproduce.cpp
+index 48f6f5a..e172099 100644
+--- a/src/pipewireproduce.cpp
++++ b/src/pipewireproduce.cpp
+@@ -335,6 +335,11 @@ void PipeWireProduce::processFrame(const PipeWireFrame &frame)
+         return;
+     }
+ 
++    if (auto raw = dynamic_cast<RawVideoEncoder *>(m_encoder.get()); raw && raw->offerToSink(f)) {
++        m_previousPts = pts;
++        return;
++    }
++
+     if (m_pendingFilterFrames + 1 > m_maxPendingFrames) {
+         qCWarning(PIPEWIRERECORD_LOGGING) << "Filter queue is full, dropping frame" << pts;
+         return;
+diff --git a/src/pipewireproduce_p.h b/src/pipewireproduce_p.h
+index 9b4e419..3c5872b 100644
+--- a/src/pipewireproduce_p.h
++++ b/src/pipewireproduce_p.h
+@@ -158,6 +158,7 @@ public:
+ 
+     // Controls how many frames we can push into ffmpeg's encoding stream
+     std::atomic_int m_maxPendingFrames = 50;
++    PipeWireBaseEncodedStream::RawFrameSink m_rawFrameSink; // set before the produce thread starts
+ 
+     Fraction m_maxFramerate = {60, 1};
+ 

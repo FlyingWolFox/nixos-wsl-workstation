@@ -201,6 +201,8 @@ in
                 ./patches/kpipewire-raw-frames.patch
                 # ...handed on without a second copy or a fresh allocation.
                 ./patches/kpipewire-raw-pooled-packets.patch
+                # ...or straight to krdp's shared window (RemoteApp), no packet.
+                ./patches/kpipewire-raw-frame-sink.patch
               ];
             });
             # And its own FreeRDP: dynamic channel PDUs as large as the client
@@ -244,6 +246,9 @@ in
               ./patches/krdp-plasma-clipboard.patch
               # Local: keys Windows keeps in RemoteApp mode, from plasma-keys.exe.
               ./patches/krdp-keys-side-channel.patch
+              # Local: RemoteApp frames copied once, PipeWire buffer -> shared
+              # window, into two buffers (full-screen motion was ~50 fps).
+              ./patches/krdp-shm-single-copy.patch
             ];
           });
         }

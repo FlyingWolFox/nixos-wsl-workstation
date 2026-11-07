@@ -77,7 +77,12 @@
   glmark2 17.8 ms -> 1.2 ms of PSO creation, KWin's first Overview frame
   ~0.4 s -> <50 ms. Overview still had no animation: /etc/xdg/kdeglobals sets
   AnimationDurationFactor=0 (plasma-rdp.nix, from the llvmpipe/H.264 days).
-- **Full-screen animations at ~50 fps** (2026-11-07). KWin renders a clean
+- ~~**Full-screen animations at ~50 fps**~~ fixed 2026-11-07:
+  krdp-shm-single-copy.patch + kpipewire-raw-frame-sink.patch (one copy
+  PipeWire buffer -> two shared buffers, ~1 ms per full frame, presents
+  16-17 ms apart, krdp ~0.17 s CPU for four full-screen animations). Still
+  open: the first animations after a connect start with 50-75 ms gaps,
+  upstream of krdp. History: (2026-11-07). KWin renders a clean
   60 Hz (perf CSV), its screencast never lacked a buffer nor waited on a
   readback (instrumented plugin, ~/rdp-work/kwin-screencast-instr.patch),
   but krdp presents full-screen frames every 19-20 ms: per 9 MB frame

@@ -1,0 +1,707 @@
+krdp: RemoteApp frames copied once, PipeWire buffer -> shared window.
+
+Full-screen motion reached the shared window at ~50 fps (presents 19-20 ms
+apart) although KWin rendered a clean 60 Hz and its screencast never lacked
+a buffer (2026-11-07). Per 9 MB frame krdp copied three times: memfd ->
+packet (kpipewire), packet -> shadow image, then rectangles -> section with
+the alpha set per pixel, and only then waited ~3 ms for msrdc's
+acknowledgement (perf: memmove 47%, SharedWindow::present 33% of krdp).
+
+- RdpConnection::rawFrameSink() hands kpipewire's raw frame sink
+  (kpipewire-raw-frame-sink.patch) to the session: SharedWindow::takeFrame()
+  copies straight out of the PipeWire buffer, which always holds the whole
+  current picture (SSE2, streaming stores, alpha forced opaque).
+- Two buffers in one section. Each frame goes into the buffer msrdc is not
+  reading: its damage plus whatever that buffer missed since it was last
+  written. It is presented at once, or when the other one is acknowledged
+  (frames meanwhile merge into it); a present unacknowledged for 200 ms is
+  taken as done (minimized msrdc). Presents and acknowledgements no longer
+  run through VideoStream's submission thread; until the first direct frame
+  it presents the shadow image once, as a full frame, so a still desktop
+  shows on connect.
+- KRDP_SHM_TRACE=1 logs every frame taken (copy time, buffer, size),
+  present and acknowledgement.
+
+Result, maximized Konsole minimized/restored: presents 16-17 ms apart
+(60 fps), ~1.0 ms (max 1.6) to copy a full 1920x1200 frame, msrdc
+acknowledges in ~3.7 ms, no frame had to wait for the other buffer. The
+first animations after a connect still start with 60-75 ms gaps, upstream
+of krdp. Applies after krdp-keys-side-channel.patch.
+
+diff --git a/server/SessionController.cpp b/server/SessionController.cpp
+index 3448b0b..fe769a5 100644
+--- a/server/SessionController.cpp
++++ b/server/SessionController.cpp
+@@ -138,6 +138,12 @@ void SessionController::onNewConnection(KRdp::RdpConnection *newConnection)
+     }
+     wrapper->session->setVideoQuality(m_quality.value());
+     wrapper->session->setRawFrames(newConnection->videoStream()->uncompressed());
++    // RemoteApp over shared memory: frames go from the PipeWire buffer
++    // straight into the shared window (one copy), see SharedWindow::takeFrame.
++    // The sink runs on kpipewire's thread and may outlive the connection.
++    if (auto sink = newConnection->rawFrameSink()) {
++        wrapper->session->setRawFrameSink(std::move(sink));
++    }
+ 
+     connect(wrapper.get(), &SessionWrapper::connectionDestroyed, this, [this](SessionWrapper *wrapper) {
+         m_wrappers.erase(std::remove_if(m_wrappers.begin(),
+diff --git a/src/AbstractSession.cpp b/src/AbstractSession.cpp
+index 7d693ec..a10720d 100644
+--- a/src/AbstractSession.cpp
++++ b/src/AbstractSession.cpp
+@@ -72,6 +72,11 @@ void AbstractSession::setRawFrames(bool raw)
+     d->rawFrames = raw;
+ }
+ 
++void AbstractSession::setRawFrameSink(PipeWireBaseEncodedStream::RawFrameSink sink)
++{
++    stream()->setRawFrameSink(std::move(sink));
++}
++
+ bool AbstractSession::rawFrames() const
+ {
+     return d->rawFrames;
+diff --git a/src/AbstractSession.h b/src/AbstractSession.h
+index c16ed32..2a76af4 100644
+--- a/src/AbstractSession.h
++++ b/src/AbstractSession.h
+@@ -47,6 +47,8 @@ public:
+      */
+     void setRawFrames(bool raw);
+     bool rawFrames() const;
++    /// Raw frames only: see PipeWireBaseEncodedStream::setRawFrameSink. Set before the session starts.
++    void setRawFrameSink(PipeWireBaseEncodedStream::RawFrameSink sink);
+ 
+     void requestStreamingEnable(QObject *requester);
+     void requestStreamingDisable(QObject *requester);
+diff --git a/src/RdpConnection.cpp b/src/RdpConnection.cpp
+index 0777140..cf9f007 100644
+--- a/src/RdpConnection.cpp
++++ b/src/RdpConnection.cpp
+@@ -383,6 +383,17 @@ SharedWindow *RdpConnection::sharedWindow() const
+     return d->sharedWindow.get();
+ }
+ 
++PipeWireBaseEncodedStream::RawFrameSink RdpConnection::rawFrameSink() const
++{
++    if (!d->sharedWindow) {
++        return {};
++    }
++    return [handle = d->sharedWindow->sinkHandle()](const PipeWireBaseEncodedStream::RawFrame &frame) {
++        std::lock_guard lock(handle->mutex);
++        return handle->window && handle->window->takeFrame(frame);
++    };
++}
++
+ void RdpConnection::channelDataQueued()
+ {
+     std::lock_guard lock(d->channelMutex);
+diff --git a/src/RdpConnection.h b/src/RdpConnection.h
+index ed2a048..3169e47 100644
+--- a/src/RdpConnection.h
++++ b/src/RdpConnection.h
+@@ -4,6 +4,7 @@
+ 
+ #pragma once
+ 
++#include <PipeWireBaseEncodedStream>
+ #include <chrono>
+ #include <memory>
+ #include <thread>
+@@ -114,6 +115,12 @@ public:
+      */
+     bool isRemoteApp() const;
+     SharedWindow *sharedWindow() const;
++    /**
++     * For the session's raw stream: hands frames straight to the shared
++     * window (empty without one). Runs on kpipewire's thread, may outlive
++     * this connection.
++     */
++    PipeWireBaseEncodedStream::RawFrameSink rawFrameSink() const;
+ 
+     /**
+      * Flow control for senders that queue data on dynamic channels faster
+diff --git a/src/SharedWindow.cpp b/src/SharedWindow.cpp
+index bff863a..6df1273 100644
+--- a/src/SharedWindow.cpp
++++ b/src/SharedWindow.cpp
+@@ -13,6 +13,10 @@
+ #include <sys/mman.h>
+ #include <unistd.h>
+ 
++#ifdef __SSE2__
++#include <emmintrin.h>
++#endif
++
+ #include <QFile>
+ #include <QMetaObject>
+ #include <QUuid>
+@@ -42,6 +46,42 @@ constexpr uint32_t WindowId = 1;
+ constexpr uint16_t ScMinimize = 0xF020;
+ constexpr uint16_t ScRestore = 0xF120;
+ constexpr uint16_t ScClose = 0xF060;
++// A present the client has not acknowledged by then is taken as done
++// (minimized msrdc, lost acknowledgement), as the old waitPresented() did.
++constexpr auto AckTimeout = std::chrono::milliseconds(200);
++
++// KRDP_SHM_TRACE=1: one line per frame taken, present and acknowledgement.
++bool shmTrace()
++{
++    static const bool on = qEnvironmentVariableIsSet("KRDP_SHM_TRACE");
++    return on;
++}
++double traceMs()
++{
++    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
++}
++
++// BGRX in, ARGB (the same bytes with A = 0xff) out. The shared section is
++// only written here, never read: streaming stores skip loading each line.
++void copyRowOpaque(uchar *dstBytes, const uchar *srcBytes, int pixels)
++{
++    auto dst = reinterpret_cast<uint32_t *>(dstBytes);
++    auto src = reinterpret_cast<const uint32_t *>(srcBytes);
++    int x = 0;
++#ifdef __SSE2__
++    for (; x < pixels && (reinterpret_cast<uintptr_t>(dst + x) & 15); ++x) {
++        dst[x] = src[x] | 0xff000000u;
++    }
++    const __m128i alpha = _mm_set1_epi32(int(0xff000000u));
++    for (; x + 4 <= pixels; x += 4) {
++        const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i *>(src + x));
++        _mm_stream_si128(reinterpret_cast<__m128i *>(dst + x), _mm_or_si128(v, alpha));
++    }
++#endif
++    for (; x < pixels; ++x) {
++        dst[x] = src[x] | 0xff000000u;
++    }
++}
+ }
+ 
+ class KRDP_NO_EXPORT SharedWindow::Private
+@@ -54,20 +94,33 @@ public:
+     std::atomic_bool handshake = false;
+     std::atomic_bool redirReady = false;
+ 
+-    std::mutex ackMutex;
+-    std::condition_variable acked;
++    // Everything below; taken by takeFrame()/present() (frame threads) and
++    // the acknowledgement callback (channel thread).
++    std::mutex mutex;
+     uint64_t presentId = 0;
+-    uint64_t ackedId = 0;
+ 
+-    // The shared buffer (one section per size).
++    // One section per size, two buffers in it. A buffer's stale region is
++    // what changed since it was last written.
++    struct Buffer {
++        uint64_t id = 0;
++        size_t offset = 0;
++        QRegion stale;
++    };
+     QSize size;
+     int fd = -1;
+     uchar *pixels = nullptr;
+     size_t length = 0;
+     uint64_t poolId = 0;
+     uint64_t bufferId = 0;
++    Buffer buffers[2];
++    int inFlight = -1; // presented, not yet acknowledged
++    int pending = -1; // written, waiting for the other one's acknowledgement
++    int last = -1; // presented last
++    QRect pendingDirty;
+     bool windowCreated = false;
+     std::atomic_bool minimized = false;
++    std::atomic_bool direct = false;
++    std::shared_ptr<SharedWindow::SinkHandle> sinkHandle = std::make_shared<SharedWindow::SinkHandle>();
+ 
+     // Debug statistics, logged every 5 s.
+     std::chrono::steady_clock::time_point presentTime;
+@@ -81,6 +134,14 @@ public:
+     bool allocate(const QSize &newSize);
+     void release();
+     void sendWindow(bool create);
++    // With mutex held: the buffer to write next for a frame of \p frameSize
++    // (allocating on size changes), or -1.
++    int beginWrite(const QSize &frameSize);
++    // With mutex held: buffer t got \p written, the picture changed in
++    // \p changed (what the other buffer now lacks); present it now or once
++    // the other one is acknowledged.
++    void endWrite(int t, const QRegion &written, const QRegion &changed);
++    void presentPending();
+ };
+ 
+ static SharedWindow::Private *privateOf(RailServerContext *context)
+@@ -184,15 +245,21 @@ static UINT redirLegacyCaps(GfxRedirServerContext *, const GFXREDIR_LEGACY_CAPS_
+ static UINT redirPresentAck(GfxRedirServerContext *context, const GFXREDIR_PRESENT_BUFFER_ACK_PDU *ack)
+ {
+     auto d = static_cast<SharedWindow::Private *>(context->custom);
+-    {
+-        std::lock_guard lock(d->ackMutex);
+-        d->ackedId = ack->presentId;
+-        const double latency = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - d->presentTime).count();
+-        d->statsAcks++;
+-        d->statsLatency += latency;
+-        d->statsLatencyMax = std::max(d->statsLatencyMax, latency);
+-    }
+-    d->acked.notify_all();
++    std::lock_guard lock(d->mutex);
++    if (ack->presentId != d->presentId || d->inFlight < 0) {
++        return CHANNEL_RC_OK; // an older present, already taken as done
++    }
++    const double latency = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - d->presentTime).count();
++    d->statsAcks++;
++    d->statsLatency += latency;
++    d->statsLatencyMax = std::max(d->statsLatencyMax, latency);
++    d->inFlight = -1;
++    if (shmTrace()) {
++        qCDebug(KRDP) << "SHMTRACE ack" << QString::number(traceMs(), 'f', 2) << "id" << ack->presentId << "latency" << latency << "pending" << d->pending;
++    }
++    if (d->pending >= 0) {
++        d->presentPending();
++    }
+     return CHANNEL_RC_OK;
+ }
+ 
+@@ -208,6 +275,13 @@ SharedWindow::~SharedWindow()
+     close();
+ }
+ 
++std::shared_ptr<SharedWindow::SinkHandle> SharedWindow::sinkHandle() const
++{
++    std::lock_guard lock(d->sinkHandle->mutex);
++    d->sinkHandle->window = const_cast<SharedWindow *>(this);
++    return d->sinkHandle;
++}
++
+ bool SharedWindow::initialize()
+ {
+     auto context = reinterpret_cast<PeerContext *>(d->session->rdpPeerContext());
+@@ -255,12 +329,9 @@ bool SharedWindow::ready() const
+     return d->handshake && d->redirReady;
+ }
+ 
+-bool SharedWindow::waitPresented(std::chrono::milliseconds timeout)
++bool SharedWindow::directFrames() const
+ {
+-    std::unique_lock lock(d->ackMutex);
+-    return d->acked.wait_for(lock, timeout, [this] {
+-        return d->ackedId == d->presentId;
+-    });
++    return d->direct;
+ }
+ 
+ bool SharedWindow::Private::allocate(const QSize &newSize)
+@@ -271,7 +342,8 @@ bool SharedWindow::Private::allocate(const QSize &newSize)
+     const QString file = path + QLatin1Char('/') + name;
+     const size_t stride = size_t(newSize.width()) * 4;
+     const size_t pageSize = sysconf(_SC_PAGESIZE);
+-    const size_t bytes = (stride * newSize.height() + pageSize - 1) & ~(pageSize - 1);
++    const size_t frameBytes = (stride * newSize.height() + pageSize - 1) & ~(pageSize - 1);
++    const size_t bytes = 2 * frameBytes;
+ 
+     // As Weston: create exclusively, fallocate (ftruncate is refused by the
+     // host), map shared. The section lives while the file is open.
+@@ -304,30 +376,40 @@ bool SharedWindow::Private::allocate(const QSize &newSize)
+         return false;
+     }
+ 
+-    GFXREDIR_CREATE_BUFFER_PDU buffer = {};
+-    buffer.poolId = poolId;
+-    buffer.bufferId = ++bufferId;
+-    buffer.offset = 0;
+-    buffer.stride = stride;
+-    buffer.width = newSize.width();
+-    buffer.height = newSize.height();
+-    // msrdc drops the connection ("internal error 0x4000002") on the first
+-    // present of an XRGB buffer; ARGB with the alpha forced opaque works.
+-    buffer.format = GFXREDIR_BUFFER_PIXEL_FORMAT_ARGB_8888;
+-    if (redir->CreateBuffer(redir, &buffer) != CHANNEL_RC_OK) {
+-        release();
+-        return false;
++    for (int i = 0; i < 2; ++i) {
++        GFXREDIR_CREATE_BUFFER_PDU buffer = {};
++        buffer.poolId = poolId;
++        buffer.bufferId = ++bufferId;
++        buffer.offset = i * frameBytes;
++        buffer.stride = stride;
++        buffer.width = newSize.width();
++        buffer.height = newSize.height();
++        // msrdc drops the connection ("internal error 0x4000002") on the first
++        // present of an XRGB buffer; ARGB with the alpha forced opaque works.
++        buffer.format = GFXREDIR_BUFFER_PIXEL_FORMAT_ARGB_8888;
++        if (redir->CreateBuffer(redir, &buffer) != CHANNEL_RC_OK) {
++            release();
++            return false;
++        }
++        buffers[i] = {buffer.bufferId, buffer.offset, QRegion(QRect(QPoint(0, 0), newSize))};
+     }
+-    qCDebug(KRDP) << "RemoteApp: shared buffer" << name << newSize;
++    inFlight = pending = last = -1;
++    pendingDirty = QRect();
++    qCDebug(KRDP) << "RemoteApp: shared buffers" << name << newSize;
+     return true;
+ }
+ 
+ void SharedWindow::Private::release()
+ {
+     if (redir && bufferId && pixels) {
+-        GFXREDIR_DESTROY_BUFFER_PDU buffer = {};
+-        buffer.bufferId = bufferId;
+-        (void)redir->DestroyBuffer(redir, &buffer);
++        for (Buffer &b : buffers) {
++            if (b.id) {
++                GFXREDIR_DESTROY_BUFFER_PDU buffer = {};
++                buffer.bufferId = b.id;
++                (void)redir->DestroyBuffer(redir, &buffer);
++            }
++            b = Buffer();
++        }
+         GFXREDIR_CLOSE_POOL_PDU pool = {};
+         pool.poolId = poolId;
+         (void)redir->ClosePool(redir, &pool);
+@@ -386,86 +468,161 @@ void SharedWindow::Private::sendWindow(bool create)
+     update->EndPaint(update->context);
+ }
+ 
+-bool SharedWindow::present(const QSize &size, const std::vector<Rect> &rects)
++int SharedWindow::Private::beginWrite(const QSize &frameSize)
+ {
+-    if (!ready() || size.isEmpty()) {
+-        return false;
+-    }
+-
+-    QRect dirty;
+-    if (size != d->size) {
+-        if (!d->allocate(size)) {
+-            return false;
++    if (frameSize != size) {
++        if (!allocate(frameSize)) {
++            return -1;
+         }
+-        d->sendWindow(!d->windowCreated);
+-        d->windowCreated = true;
+-        // A new buffer starts empty: whatever is not in rects stays black
+-        // until it changes, so the caller sends a full frame on size changes.
+-        dirty = QRect(QPoint(0, 0), size);
++        sendWindow(!windowCreated);
++        windowCreated = true;
++    }
++    if (inFlight >= 0 && std::chrono::steady_clock::now() - presentTime > AckTimeout) {
++        inFlight = -1;
++    }
++    // Keep adding to a buffer that waits to be presented; otherwise the one
++    // the client is not reading.
++    if (pending >= 0) {
++        return pending;
+     }
++    if (inFlight >= 0) {
++        return 1 - inFlight;
++    }
++    return last >= 0 ? 1 - last : 0;
++}
+ 
+-    // BGRX in, ARGB (the same bytes with A = 0xff) out.
+-    const size_t stride = size_t(size.width()) * 4;
+-    for (const Rect &r : rects) {
+-        const QRect clipped = r.rect & QRect(QPoint(0, 0), size);
+-        if (clipped != r.rect) {
+-            continue;
+-        }
+-        for (int y = 0; y < r.rect.height(); ++y) {
+-            const auto *src = reinterpret_cast<const uint32_t *>(r.pixels + size_t(y) * r.rect.width() * 4);
+-            auto *dst = reinterpret_cast<uint32_t *>(d->pixels + size_t(r.rect.y() + y) * stride + size_t(r.rect.x()) * 4);
+-            for (int x = 0; x < r.rect.width(); ++x) {
+-                dst[x] = src[x] | 0xff000000u;
+-            }
++void SharedWindow::Private::endWrite(int t, const QRegion &written, const QRegion &changed)
++{
++    buffers[t].stale = QRegion();
++    buffers[1 - t].stale += changed;
++    if (!written.isEmpty()) {
++        pendingDirty |= written.boundingRect();
++        pending = t;
++        for (const QRect &r : written) {
++            statsBytes += qint64(r.width()) * r.height() * 4;
+         }
+-        dirty |= r.rect;
+     }
+-    if (dirty.isEmpty()) {
+-        return false;
++    if (pending >= 0 && inFlight < 0) {
++        presentPending();
+     }
++}
+ 
++void SharedWindow::Private::presentPending()
++{
++    const int t = pending;
+     GFXREDIR_PRESENT_BUFFER_PDU present = {};
+-    RECTANGLE_32 dirtyRect = {uint32_t(dirty.x()), uint32_t(dirty.y()), uint32_t(dirty.width()), uint32_t(dirty.height())};
++    RECTANGLE_32 dirtyRect = {uint32_t(pendingDirty.x()), uint32_t(pendingDirty.y()), uint32_t(pendingDirty.width()), uint32_t(pendingDirty.height())};
+     RECTANGLE_32 opaque = {0, 0, uint32_t(size.width()), uint32_t(size.height())};
+-    {
+-        std::lock_guard lock(d->ackMutex);
+-        present.presentId = ++d->presentId;
+-        d->presentTime = std::chrono::steady_clock::now();
+-        d->statsPresents++;
+-        for (const Rect &r : rects) {
+-            d->statsBytes += qint64(r.rect.width()) * r.rect.height() * 4;
+-        }
+-        const auto now = d->presentTime;
+-        if (now - d->statsStart >= std::chrono::seconds(5)) {
+-            const double secs = std::chrono::duration<double>(now - d->statsStart).count();
+-            qCDebug(KRDP) << "RemoteApp: presents/s" << d->statsPresents / secs << "acks/s" << d->statsAcks / secs << "MB/s"
+-                          << d->statsBytes / secs / 1e6 << "ack ms avg" << (d->statsAcks ? d->statsLatency / d->statsAcks : 0) << "max"
+-                          << d->statsLatencyMax;
+-            d->statsStart = now;
+-            d->statsPresents = d->statsAcks = 0;
+-            d->statsLatency = d->statsLatencyMax = 0;
+-            d->statsBytes = 0;
+-        }
+-    }
++    present.presentId = ++presentId;
+     present.timestamp = 0; // no A/V sync on the client
+     present.windowId = WindowId;
+-    present.bufferId = d->bufferId;
++    present.bufferId = buffers[t].id;
+     present.orientation = 0;
+     present.targetWidth = size.width();
+     present.targetHeight = size.height();
+     present.dirtyRect = dirtyRect;
+     present.numOpaqueRects = 1;
+     present.opaqueRects = &opaque;
+-    if (d->redir->PresentBuffer(d->redir, &present) != CHANNEL_RC_OK) {
+-        std::lock_guard lock(d->ackMutex);
+-        d->ackedId = d->presentId; // nothing in flight
++    pending = -1;
++    pendingDirty = QRect();
++    last = t;
++    presentTime = std::chrono::steady_clock::now();
++    inFlight = redir->PresentBuffer(redir, &present) == CHANNEL_RC_OK ? t : -1;
++    if (shmTrace()) {
++        qCDebug(KRDP) << "SHMTRACE present" << QString::number(traceMs(), 'f', 2) << "id" << present.presentId << "buffer" << t;
++    }
++
++    statsPresents++;
++    if (presentTime - statsStart >= std::chrono::seconds(5)) {
++        const double secs = std::chrono::duration<double>(presentTime - statsStart).count();
++        qCDebug(KRDP) << "RemoteApp: presents/s" << statsPresents / secs << "acks/s" << statsAcks / secs << "MB/s" << statsBytes / secs / 1e6
++                      << "ack ms avg" << (statsAcks ? statsLatency / statsAcks : 0) << "max" << statsLatencyMax;
++        statsStart = presentTime;
++        statsPresents = statsAcks = 0;
++        statsLatency = statsLatencyMax = 0;
++        statsBytes = 0;
++    }
++}
++
++bool SharedWindow::takeFrame(const PipeWireBaseEncodedStream::RawFrame &frame)
++{
++    if (!ready() || frame.size.isEmpty() || !frame.data) {
+         return false;
+     }
++    const double traceStart = shmTrace() ? traceMs() : 0;
++    std::lock_guard lock(d->mutex);
++    const int t = d->beginWrite(frame.size);
++    if (t < 0) {
++        return false;
++    }
++    const int inFlightBefore = d->inFlight;
++    // The PipeWire buffer holds the whole current picture: copy this frame's
++    // changes and whatever this buffer missed since it was last written.
++    const QRect bounds(QPoint(0, 0), frame.size);
++    QRegion region = (frame.damage + d->buffers[t].stale) & bounds;
++    if (region.rectCount() > 64) {
++        region = region.boundingRect();
++    }
++    uchar *base = d->pixels + d->buffers[t].offset;
++    const size_t stride = size_t(frame.size.width()) * 4;
++    for (const QRect &r : region) {
++        for (int y = r.top(); y <= r.bottom(); ++y) {
++            copyRowOpaque(base + size_t(y) * stride + size_t(r.x()) * 4, frame.data + size_t(y) * frame.stride + size_t(r.x()) * 4, r.width());
++        }
++    }
++#ifdef __SSE2__
++    _mm_sfence(); // streaming stores visible before the present goes out
++#endif
++    if (shmTrace()) {
++        qint64 px = 0;
++        for (const QRect &r : region) {
++            px += qint64(r.width()) * r.height();
++        }
++        qCDebug(KRDP) << "SHMTRACE frame" << QString::number(traceStart, 'f', 2) << "copy ms" << traceMs() - traceStart << "buffer" << t << "inflight" << inFlightBefore
++                      << "Mpx" << px / 1e6;
++    }
++    d->endWrite(t, region, frame.damage & bounds);
++    d->direct = true;
+     return true;
+ }
+ 
++bool SharedWindow::present(const QSize &size, const std::vector<Rect> &rects)
++{
++    if (!ready() || size.isEmpty()) {
++        return false;
++    }
++    std::lock_guard lock(d->mutex);
++    const int t = d->beginWrite(size);
++    if (t < 0) {
++        return false;
++    }
++    uchar *base = d->pixels + d->buffers[t].offset;
++    const size_t stride = size_t(size.width()) * 4;
++    QRegion written;
++    for (const Rect &r : rects) {
++        if ((r.rect & QRect(QPoint(0, 0), size)) != r.rect) {
++            continue;
++        }
++        for (int y = 0; y < r.rect.height(); ++y) {
++            copyRowOpaque(base + size_t(r.rect.y() + y) * stride + size_t(r.rect.x()) * 4, reinterpret_cast<const uchar *>(r.pixels) + size_t(y) * r.rect.width() * 4, r.rect.width());
++        }
++        written += r.rect;
++    }
++#ifdef __SSE2__
++    _mm_sfence();
++#endif
++    // The rectangles cover the frame (see the header): nothing stale left.
++    d->endWrite(t, written, written);
++    return !written.isEmpty();
++}
++
+ void SharedWindow::close()
+ {
++    {
++        std::lock_guard lock(d->sinkHandle->mutex); // waits for a takeFrame() in progress
++        d->sinkHandle->window = nullptr;
++    }
++    std::lock_guard lock(d->mutex);
+     if (d->redir) {
+         d->release();
+         (void)d->redir->Close(d->redir);
+diff --git a/src/SharedWindow.h b/src/SharedWindow.h
+index e229081..9363e92 100644
+--- a/src/SharedWindow.h
++++ b/src/SharedWindow.h
+@@ -6,12 +6,16 @@
+ 
+ #include <chrono>
+ #include <memory>
++#include <mutex>
+ #include <vector>
+ 
+ #include <QRect>
++#include <QRegion>
+ #include <QSize>
+ #include <QString>
+ 
++#include <PipeWireBaseEncodedStream>
++
+ #include "krdp_export.h"
+ 
+ namespace KRdp
+@@ -29,11 +33,14 @@ class RdpConnection;
+  *
+  * Used for clients that connect in RemoteApp mode (msrdc started like WSLg
+  * starts it, see plasma-rdp-connect) when Server::sharedMemoryPath() is set.
+- * Sequence: RAIL handshake, gfxredir caps, then on the first present the
+- * window (borderless, covering the RDP monitor), a pool on a shared section
+- * and a buffer in it. Each present copies the changed rectangles into the
+- * buffer and waits for the client's acknowledgement of the previous one, so
+- * the client never reads a buffer while it is written.
++ * Sequence: RAIL handshake, gfxredir caps, then on the first frame the
++ * window (borderless, covering the RDP monitor) and a pool on a shared
++ * section with two buffers. Frames come straight from the PipeWire buffer
++ * (takeFrame(), through kpipewire's raw frame sink): what changed is copied
++ * into the buffer the client is not reading, which is presented at once or,
++ * while the other one is still unacknowledged, as soon as the client
++ * acknowledges it (frames meanwhile merge into it). One copy per frame, and
++ * the copy overlaps the client's read of the other buffer.
+  */
+ class KRDP_NO_EXPORT SharedWindow
+ {
+@@ -57,17 +64,31 @@ public:
+     bool ready() const;
+ 
+     /**
+-     * Wait (up to timeout) until the client has acknowledged the previous
+-     * present. Returns false on timeout.
++     * A frame from kpipewire's raw frame sink (any thread): copy what the
++     * buffer being written lacks out of it and present when possible.
++     * Returns false (frame not taken) until ready().
+      */
+-    bool waitPresented(std::chrono::milliseconds timeout);
++    bool takeFrame(const PipeWireBaseEncodedStream::RawFrame &frame);
++
++    /// takeFrame() has delivered frames: the packet path stays idle.
++    bool directFrames() const;
+ 
+     /**
+-     * Copy the rectangles into the shared buffer (frame size \p size) and
+-     * present them. Returns false if nothing was presented.
++     * Present a whole frame given as rectangles that cover it (the first
++     * picture, from the shadow image, before any frame came directly).
+      */
+     bool present(const QSize &size, const std::vector<Rect> &rects);
+ 
++    /**
++     * For kpipewire's raw frame sink, which runs on another thread and may
++     * outlive this window: the handle's window is null once it is closed.
++     */
++    struct SinkHandle {
++        std::mutex mutex;
++        SharedWindow *window = nullptr;
++    };
++    std::shared_ptr<SinkHandle> sinkHandle() const;
++
+     void close();
+ 
+     class Private; // opaque; public for the FreeRDP callbacks
+diff --git a/src/VideoStream.cpp b/src/VideoStream.cpp
+index 0ab2072..c02d05b 100644
+--- a/src/VideoStream.cpp
++++ b/src/VideoStream.cpp
+@@ -232,11 +232,9 @@ bool VideoStream::initialize()
+                 // frames pile up in the queue (latency and memory grow) when
+                 // the client is slower than the screen. Changes meanwhile
+                 // merge in the shadow image.
+-                // RemoteApp: the client reads the shared buffer until it
+-                // acknowledges the present; write it only after that.
+-                if (d->session->isRemoteApp()) {
+-                    d->session->sharedWindow()->waitPresented(std::chrono::milliseconds(200));
+-                } else {
++                // RemoteApp: the SharedWindow paces presents by the client's
++                // acknowledgements itself.
++                if (!d->session->isRemoteApp()) {
+                     d->session->waitChannelDataSent(std::chrono::milliseconds(200));
+                 }
+                 const auto interval = std::chrono::microseconds(1000000 / std::max(1, d->requestedFrameRate.load()));
+@@ -400,12 +398,28 @@ bool VideoStream::sendRawUpdate()
+     std::vector<QByteArray> packets; // keeps rects' pixels alive
+     {
+         std::lock_guard lock(d->shadowMutex);
++        if (d->session->isRemoteApp() && d->session->sharedWindow()->directFrames()) {
++            // Frames go straight from PipeWire into the SharedWindow (raw
++            // frame sink): nothing to do here. Clear the pending reset too,
++            // or the submission loop never waits (it spun on a core).
++            d->dirty = QRegion();
++            d->dirtyPackets.clear();
++            d->dirtyPacketBytes = 0;
++            d->pendingReset = false;
++            return false;
++        }
+         if (d->shadow.isNull()) {
+             return false;
+         }
+         size = d->shadow.size();
+-        // A new shared buffer (first frame, size change) starts empty.
+-        if (d->pendingReset || (d->session->isRemoteApp() && size != d->sharedSize)) {
++        if (d->session->isRemoteApp()) {
++            // Until the first frame comes straight from PipeWire, present the
++            // whole shadow image (SharedWindow::present wants full frames).
++            if (!d->dirty.isEmpty() || d->pendingReset || size != d->sharedSize) {
++                d->dirty = QRect(QPoint(0, 0), size);
++                d->dirtyPacketsComplete = false;
++            }
++        } else if (d->pendingReset) {
+             d->dirty = QRect(QPoint(0, 0), size);
+             d->dirtyPacketsComplete = false;
+         }
