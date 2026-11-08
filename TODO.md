@@ -152,8 +152,13 @@
   per six slides); the buffer cache dropped staging buffers after ~1 s
   (re-created at each slide start); the budget was read every 100 ms. KWin
   main thread host waits per six slides: ~250 -> 6-11 ms. Still ~1 krdp gap
-  >25 ms per slide (largest 20-37 ms): not host waits any more; next look at
-  CPU work in the first frame (uploads, blur, shadows) and GPU time. Tool: ~/rdp-work/slide-measure.sh (perf sched record +
+  >25 ms per slide (largest 20-37 ms): not host waits any more. Parked
+  2026-11-08, the user finds slides and maximizes "nice and smooth". If
+  picked up: first check why whole windows are re-uploaded when a slide
+  brings them into view (updateShmTexture 1920x1114/1920x1199 per slide:
+  KWin dropping textures of hidden windows, or clients repainting when they
+  become visible?); only then CPU work in the first frame (9 MB uploads,
+  blur, shadows) and GPU time. Tool: ~/rdp-work/slide-measure.sh (perf sched record +
   timehist, KRDP_SHM_TRACE for krdp gaps).
   Cold start checked 2026-11-08 (~/rdp-work/coldstart: cold-test.sh,
   analyze.py): not PSO compiles. With an empty Mesa cache KWin compiles 12
