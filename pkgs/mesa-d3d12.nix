@@ -29,6 +29,8 @@
     ../modules/patches/mesa-d3d12-pso-cache.patch
     # Budget queries are host round trips under WSL; at most every 100 ms.
     ../modules/patches/mesa-d3d12-memory-info-cache.patch
+    # Textures placed in pooled heaps: committed ones cost host round trips.
+    ../modules/patches/mesa-d3d12-placed-textures.patch
   ] ++ lib.optional experiments ../modules/patches/mesa-d3d12-experiment-switches.patch;
 
   # Later -D options override nixpkgs' earlier ones (same set the dev tree

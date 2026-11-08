@@ -113,9 +113,20 @@
   queries per batch were the largest part, fixed by
   mesa-d3d12-memory-info-cache.patch (host waits per 6 slides 1042 -> ~550
   ms, longest stall 28 -> ~10 ms, krdp gaps >25 ms per slide 5-9 -> 1-4).
-  Left: ~500 create/destroy_allocation (+map_gpu_va) per 6 slides (~300 ms;
-  find what is allocated per frame and pool it) and real fence waits
-  (~210 ms). Tool: ~/rdp-work/slide-measure.sh (perf sched record +
+  Allocation churn fixed 2026-11-08 by mesa-d3d12-placed-textures.patch
+  (textures placed in pooled heaps; ~/rdp-work/alloc, uprobes on
+  libgallium found the callers): of ~530 textures per 6 slides, ~300 were
+  KWin's blur reallocating its 5 offscreen textures per pass (output and
+  screencast) every frame while the floating panel animates its blur region
+  (slides between a desktop with a maximized window and an empty one),
+  ~150 st/mesa's temporary textures for blit-based TexSubImage (d3d12 sets
+  PIPE_TEXTURE_TRANSFER_BLIT; BGRA uploads into RGBA8, e.g. the panel's
+  1920x71 surface every frame), ~80 shadow textures. Placed resources cost
+  no host call (~/rdp-work/placed probe). Host waits per 6 slides 558/585 ->
+  370/358 ms, allocation calls ~530 -> ~35 each, krdp gaps >25 ms per slide
+  2.3 -> 1.8 avg, largest 49-119 -> 36-78 ms; no LiveKernelEvent. Left:
+  real fence waits (~280 ms, the time partly moved there) and the double
+  render. Tool: ~/rdp-work/slide-measure.sh (perf sched record +
   timehist, KRDP_SHM_TRACE for krdp gaps).
   Cold start checked 2026-11-08 (~/rdp-work/coldstart: cold-test.sh,
   analyze.py): not PSO compiles. With an empty Mesa cache KWin compiles 12

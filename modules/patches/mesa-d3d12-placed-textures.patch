@@ -1,0 +1,605 @@
+Mesa d3d12: place textures in pooled heaps instead of committed resources.
+Under WSL every committed resource costs synchronous host round trips over
+the VM bus (D3DKMTCreateAllocation, MapGpuVirtualAddress, DestroyAllocation;
+~0.4 ms each when idle, several ms when the host is busy). KWin created ~530
+textures during six desktop-switch slides: its blur effect reallocates five
+offscreen textures per pass whenever a blurred region changes size (the
+floating panel animating), st/mesa makes a temporary texture for every
+blit-based TexSubImage (BGRA uploads into RGBA8), shadows are re-uploaded.
+A placed resource in an existing heap needs no host call (probe: 200 placed
+create+release 3.2 ms and zero ioctls, committed 82 ms and 1206).
+Single-sampled, single-plane, non-shared color textures up to 16 MB go into
+64 MB heaps (util_vma_heap, up to D3D12_PLACED_MB, default 256); depth/stencil
+stays committed. A range is freed when the bo is destroyed, after the last
+batch using it completed. Placed render targets are initialized as D3D12
+requires: aliasing barrier, COMMON -> RENDER_TARGET, DiscardResource, back
+to COMMON, in the state fixup command list of the first submission that
+references them (under the submit mutex). tex-churn (KWin-like churn,
+readback-checked): host allocation calls 2201 -> 100, 6.8 -> 4.1 ms/frame,
+no mismatches. D3D12_PLACED=0 disables, D3D12_PLACED_DEBUG=1 logs.
+Applies after mesa-d3d12-memory-info-cache.patch.
+diff --git a/src/gallium/drivers/d3d12/d3d12_bufmgr.cpp b/src/gallium/drivers/d3d12/d3d12_bufmgr.cpp
+index ace6cb2..dda1e9d 100644
+--- a/src/gallium/drivers/d3d12/d3d12_bufmgr.cpp
++++ b/src/gallium/drivers/d3d12/d3d12_bufmgr.cpp
+@@ -22,6 +22,7 @@
+  */
+ 
+ #include "d3d12_bufmgr.h"
++#include "d3d12_placed.h"
+ #include "d3d12_context.h"
+ #include "d3d12_format.h"
+ #include "d3d12_screen.h"
+@@ -204,6 +205,10 @@ d3d12_bo_unreference(struct d3d12_bo *bo)
+       d3d12_resource_state_cleanup(&bo->global_state);
+       if (bo->res)
+          bo->res->Release();
++      /* Every batch that used it has completed (batches hold references
++       * until their fence signalled): the range can be reused. */
++      if (bo->placed_size)
++         d3d12_placed_free(bo->screen, bo->placed_heap, bo->placed_offset, bo->placed_size);
+ 
+       uint64_t mask = bo->local_context_state_mask;
+       while (mask) {
+diff --git a/src/gallium/drivers/d3d12/d3d12_bufmgr.h b/src/gallium/drivers/d3d12/d3d12_bufmgr.h
+index 64fdd15..798c99f 100644
+--- a/src/gallium/drivers/d3d12/d3d12_bufmgr.h
++++ b/src/gallium/drivers/d3d12/d3d12_bufmgr.h
+@@ -72,6 +72,14 @@ struct d3d12_bo {
+    enum d3d12_residency_status residency_status;
+    uint32_t local_needs_resolve_state;
+ 
++   /* Placed in a pooled heap (d3d12_placed.cpp) when placed_size != 0;
++    * placed_init is the pending enum d3d12_placed_init, claimed by the first
++    * submission that references the bo. */
++   uint64_t placed_offset;
++   uint64_t placed_size;
++   unsigned placed_heap;
++   uint32_t placed_init;
++
+    unsigned local_context_state_mask;
+    uint8_t local_reference_mask[16];
+ 
+diff --git a/src/gallium/drivers/d3d12/d3d12_placed.cpp b/src/gallium/drivers/d3d12/d3d12_placed.cpp
+new file mode 100644
+index 0000000..cf371bf
+--- /dev/null
++++ b/src/gallium/drivers/d3d12/d3d12_placed.cpp
+@@ -0,0 +1,226 @@
++/*
++ * Copyright © Microsoft Corporation
++ * SPDX-License-Identifier: MIT
++ */
++
++/* Textures placed in pooled heaps instead of committed.
++ *
++ * Under WSL (GPU paravirtualization) every committed resource costs
++ * synchronous round trips to the Windows host: D3DKMTCreateAllocation,
++ * MapGpuVirtualAddress and later DestroyAllocation, ~0.4 ms per texture on an
++ * idle host and several ms when it is busy. Compositors create and destroy
++ * textures all the time (KWin's blur reallocates its offscreen textures
++ * whenever a blurred region changes size; st/mesa makes a temporary texture
++ * for every blit-based TexSubImage). A placed resource in an existing heap
++ * needs no host call at all.
++ *
++ * Eligible: single-sampled, single-plane, non-shared color textures up to
++ * PLACED_MAX_SIZE. Depth/stencil textures stay committed. Ranges come from
++ * PLACED_HEAP_SIZE heaps (util_vma_heap each), created on demand up to the
++ * pool cap and kept until the screen goes. A range is freed when the bo is
++ * destroyed, which is after the last batch that used it completed.
++ *
++ * D3D12 requires placed render targets to be initialized by a Clear, a full
++ * Copy or a DiscardResource before any other use, and an aliasing barrier
++ * when memory switches between resources. Both happen in the state fixup
++ * command list of the first submission that references the texture
++ * (d3d12_resource_state.cpp), under the submit mutex, so before any use on
++ * the queue.
++ *
++ * D3D12_PLACED=0 disables the pool, D3D12_PLACED_MB sets its cap (default
++ * 256), D3D12_PLACED_DEBUG=1 logs heap creation and periodic counts.
++ */
++
++#include "d3d12_placed.h"
++#include "d3d12_screen.h"
++
++#include "pipe/p_state.h"
++#include "util/format/u_format.h"
++#include "util/simple_mtx.h"
++#include "util/u_debug.h"
++#include "util/u_memory.h"
++#include "util/vma.h"
++
++#include <dxguids/dxguids.h>
++#include <stdio.h>
++
++#define PLACED_HEAP_SIZE (64ull << 20)
++#define PLACED_MAX_SIZE (16ull << 20)
++#define PLACED_MAX_HEAPS 64
++/* util_vma_heap returns 0 for failure: ranges start here, not at 0. */
++#define PLACED_BASE D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT
++
++struct d3d12_placed_heap {
++   ID3D12Heap *heap;
++   struct util_vma_heap vma;
++   uint64_t used;
++};
++
++struct d3d12_placed_pool {
++   simple_mtx_t lock;
++   struct d3d12_placed_heap heaps[PLACED_MAX_HEAPS];
++   unsigned num_heaps;
++   unsigned max_heaps;
++   bool debug;
++   uint64_t num_placed, num_freed, num_fallback;
++};
++
++void
++d3d12_placed_pool_init(struct d3d12_screen *screen)
++{
++   screen->placed_pool = nullptr;
++   if (!debug_get_bool_option("D3D12_PLACED", true))
++      return;
++   /* One heap for any kind of texture needs resource heap tier 2. */
++   if (screen->opts.ResourceHeapTier < D3D12_RESOURCE_HEAP_TIER_2)
++      return;
++
++   uint64_t cap_mb = debug_get_num_option("D3D12_PLACED_MB", 256);
++   unsigned max_heaps = (unsigned)MIN2(cap_mb / (PLACED_HEAP_SIZE >> 20), PLACED_MAX_HEAPS);
++   if (!max_heaps)
++      return;
++
++   struct d3d12_placed_pool *pool = CALLOC_STRUCT(d3d12_placed_pool);
++   if (!pool)
++      return;
++   simple_mtx_init(&pool->lock, mtx_plain);
++   pool->max_heaps = max_heaps;
++   pool->debug = debug_get_bool_option("D3D12_PLACED_DEBUG", false);
++   screen->placed_pool = pool;
++}
++
++void
++d3d12_placed_pool_destroy(struct d3d12_screen *screen)
++{
++   struct d3d12_placed_pool *pool = screen->placed_pool;
++   if (!pool)
++      return;
++   for (unsigned i = 0; i < pool->num_heaps; i++) {
++      util_vma_heap_finish(&pool->heaps[i].vma);
++      pool->heaps[i].heap->Release();
++   }
++   simple_mtx_destroy(&pool->lock);
++   FREE(pool);
++   screen->placed_pool = nullptr;
++}
++
++static bool
++placed_eligible(const struct pipe_resource *templ, const D3D12_RESOURCE_DESC *desc)
++{
++   if (desc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ||
++       desc->Dimension == D3D12_RESOURCE_DIMENSION_UNKNOWN)
++      return false;
++   if (desc->SampleDesc.Count > 1 || desc->Layout != D3D12_TEXTURE_LAYOUT_UNKNOWN)
++      return false;
++   if (desc->Flags & (D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL |
++                      D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS |
++                      D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER))
++      return false;
++   if (util_format_is_depth_or_stencil(templ->format) ||
++       util_format_get_num_planes(templ->format) > 1)
++      return false;
++   if (templ->bind & (PIPE_BIND_DEPTH_STENCIL | PIPE_BIND_SHARED | PIPE_BIND_SCANOUT |
++                      PIPE_BIND_LINEAR | PIPE_BIND_DISPLAY_TARGET))
++      return false;
++   if (templ->flags & PIPE_RESOURCE_FLAG_SPARSE)
++      return false;
++   return true;
++}
++
++static bool
++placed_add_heap(struct d3d12_screen *screen, struct d3d12_placed_pool *pool)
++{
++   D3D12_HEAP_DESC heap_desc = {};
++   heap_desc.SizeInBytes = PLACED_HEAP_SIZE;
++   heap_desc.Properties = GetCustomHeapProperties(screen->dev, D3D12_HEAP_TYPE_DEFAULT);
++   heap_desc.Alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
++   /* Tier 2: buffers and all kinds of textures. Contents are undefined
++    * anyway (every texture is initialized before use). */
++   heap_desc.Flags = D3D12_HEAP_FLAG_CREATE_NOT_ZEROED;
++
++   ID3D12Heap *heap = nullptr;
++   if (FAILED(screen->dev->CreateHeap(&heap_desc, IID_PPV_ARGS(&heap)))) {
++      heap_desc.Flags = D3D12_HEAP_FLAG_NONE;
++      if (FAILED(screen->dev->CreateHeap(&heap_desc, IID_PPV_ARGS(&heap))))
++         return false;
++   }
++
++   struct d3d12_placed_heap *h = &pool->heaps[pool->num_heaps++];
++   h->heap = heap;
++   h->used = 0;
++   util_vma_heap_init(&h->vma, PLACED_BASE, PLACED_HEAP_SIZE);
++   h->vma.alloc_high = false;
++   if (pool->debug)
++      fprintf(stderr, "d3d12 placed: heap %u created (%llu MB)\n", pool->num_heaps - 1,
++              (unsigned long long)(PLACED_HEAP_SIZE >> 20));
++   return true;
++}
++
++bool
++d3d12_placed_alloc(struct d3d12_screen *screen,
++                   const struct pipe_resource *templ,
++                   const D3D12_RESOURCE_DESC *desc,
++                   ID3D12Heap **heap,
++                   uint64_t *offset,
++                   uint64_t *size,
++                   unsigned *heap_index)
++{
++   struct d3d12_placed_pool *pool = screen->placed_pool;
++   /* DiscardResource on render targets needs a direct queue. */
++   if (!pool || screen->queue_type != D3D12_COMMAND_LIST_TYPE_DIRECT || !placed_eligible(templ, desc))
++      return false;
++
++   D3D12_RESOURCE_DESC info_desc = *desc;
++   D3D12_RESOURCE_ALLOCATION_INFO info = GetResourceAllocationInfo(screen->dev, 0, 1, &info_desc);
++   if (info.SizeInBytes == UINT64_MAX || info.SizeInBytes == 0 || info.SizeInBytes > PLACED_MAX_SIZE ||
++       info.Alignment > D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT)
++      return false;
++   uint64_t alloc_size = align64(info.SizeInBytes, D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT);
++
++   simple_mtx_lock(&pool->lock);
++   uint64_t addr = 0;
++   unsigned i;
++   for (i = 0; i < pool->num_heaps; i++) {
++      addr = util_vma_heap_alloc(&pool->heaps[i].vma, alloc_size, D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT);
++      if (addr)
++         break;
++   }
++   if (!addr && pool->num_heaps < pool->max_heaps && placed_add_heap(screen, pool)) {
++      i = pool->num_heaps - 1;
++      addr = util_vma_heap_alloc(&pool->heaps[i].vma, alloc_size, D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT);
++   }
++   if (!addr) {
++      pool->num_fallback++;
++      simple_mtx_unlock(&pool->lock);
++      return false;
++   }
++   pool->heaps[i].used += alloc_size;
++   pool->num_placed++;
++   if (pool->debug && (pool->num_placed % 500) == 0) {
++      uint64_t used = 0;
++      for (unsigned j = 0; j < pool->num_heaps; j++)
++         used += pool->heaps[j].used;
++      fprintf(stderr, "d3d12 placed: %llu placed, %llu freed, %llu fallbacks, %u heaps, %llu MB used\n",
++              (unsigned long long)pool->num_placed, (unsigned long long)pool->num_freed,
++              (unsigned long long)pool->num_fallback, pool->num_heaps, (unsigned long long)(used >> 20));
++   }
++   simple_mtx_unlock(&pool->lock);
++
++   *heap = pool->heaps[i].heap;
++   *offset = addr - PLACED_BASE;
++   *size = alloc_size;
++   *heap_index = i;
++   return true;
++}
++
++void
++d3d12_placed_free(struct d3d12_screen *screen, unsigned heap_index, uint64_t offset, uint64_t size)
++{
++   struct d3d12_placed_pool *pool = screen->placed_pool;
++   assert(pool && heap_index < pool->num_heaps);
++   simple_mtx_lock(&pool->lock);
++   util_vma_heap_free(&pool->heaps[heap_index].vma, offset + PLACED_BASE, size);
++   pool->heaps[heap_index].used -= size;
++   pool->num_freed++;
++   simple_mtx_unlock(&pool->lock);
++}
+diff --git a/src/gallium/drivers/d3d12/d3d12_placed.h b/src/gallium/drivers/d3d12/d3d12_placed.h
+new file mode 100644
+index 0000000..54dd832
+--- /dev/null
++++ b/src/gallium/drivers/d3d12/d3d12_placed.h
+@@ -0,0 +1,45 @@
++/*
++ * Copyright © Microsoft Corporation
++ * SPDX-License-Identifier: MIT
++ */
++
++/* Textures placed in pooled heaps instead of committed, see d3d12_placed.cpp. */
++
++#ifndef D3D12_PLACED_H
++#define D3D12_PLACED_H
++
++#include "d3d12_common.h"
++
++struct d3d12_screen;
++struct d3d12_bo;
++struct pipe_resource;
++
++/* What a placed texture needs before its first use, done in the state fixup
++ * command list of the first submission that references it. */
++enum d3d12_placed_init {
++   D3D12_PLACED_INIT_NONE = 0,
++   D3D12_PLACED_INIT_ALIAS,      /* aliasing barrier */
++   D3D12_PLACED_INIT_DISCARD,    /* aliasing barrier + DiscardResource (render targets) */
++};
++
++void
++d3d12_placed_pool_init(struct d3d12_screen *screen);
++
++void
++d3d12_placed_pool_destroy(struct d3d12_screen *screen);
++
++/* A heap range for a texture with this description, or false (not
++ * eligible, too large, pool full): create it committed then. */
++bool
++d3d12_placed_alloc(struct d3d12_screen *screen,
++                   const struct pipe_resource *templ,
++                   const D3D12_RESOURCE_DESC *desc,
++                   ID3D12Heap **heap,
++                   uint64_t *offset,
++                   uint64_t *size,
++                   unsigned *heap_index);
++
++void
++d3d12_placed_free(struct d3d12_screen *screen, unsigned heap_index, uint64_t offset, uint64_t size);
++
++#endif
+diff --git a/src/gallium/drivers/d3d12/d3d12_resource.cpp b/src/gallium/drivers/d3d12/d3d12_resource.cpp
+index 88be1bc..27b2c09 100644
+--- a/src/gallium/drivers/d3d12/d3d12_resource.cpp
++++ b/src/gallium/drivers/d3d12/d3d12_resource.cpp
+@@ -28,6 +28,7 @@
+ #include "d3d12_format.h"
+ #include "d3d12_screen.h"
+ #include "d3d12_debug.h"
++#include "d3d12_placed.h"
+ 
+ #include "pipebuffer/pb_bufmgr.h"
+ #include "util/slab.h"
+@@ -198,7 +199,8 @@ init_texture(struct d3d12_screen *screen,
+              struct d3d12_resource *res,
+              const struct pipe_resource *templ,
+              ID3D12Heap *heap,
+-             uint64_t placed_offset)
++             uint64_t placed_offset,
++             bool allow_pool)
+ {
+    ID3D12Resource *d3d12_res;
+ 
+@@ -307,6 +309,13 @@ init_texture(struct d3d12_screen *screen,
+    if (templ->bind & (PIPE_BIND_SCANOUT | PIPE_BIND_LINEAR))
+       desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+ 
++   /* No heap given: place it in the screen's texture pool if it qualifies
++    * (no host round trips under WSL, see d3d12_placed.cpp). */
++   uint64_t pool_size = 0;
++   unsigned pool_heap = 0;
++   if (!heap && allow_pool)
++      d3d12_placed_alloc(screen, templ, &desc, &heap, &placed_offset, &pool_size, &pool_heap);
++
+    HRESULT hres = E_FAIL;
+    enum d3d12_residency_status init_residency;
+ #ifndef _GAMING_XBOX
+@@ -397,8 +406,13 @@ init_texture(struct d3d12_screen *screen,
+       }
+    }
+ 
+-   if (FAILED(hres))
++   if (FAILED(hres)) {
++      if (pool_size) {
++         d3d12_placed_free(screen, pool_heap, placed_offset, pool_size);
++         return init_texture(screen, res, templ, nullptr, 0, false);
++      }
+       return false;
++   }
+ 
+    if (screen->winsys && (templ->bind & PIPE_BIND_DISPLAY_TARGET)) {
+       struct sw_winsys *winsys = screen->winsys;
+@@ -423,6 +437,18 @@ init_texture(struct d3d12_screen *screen,
+    }
+ 
+    res->bo = d3d12_bo_wrap_res(screen, d3d12_res, init_residency);
++   if (pool_size) {
++      if (!res->bo) {
++         d3d12_res->Release();
++         d3d12_placed_free(screen, pool_heap, placed_offset, pool_size);
++         return false;
++      }
++      res->bo->placed_heap = pool_heap;
++      res->bo->placed_offset = placed_offset;
++      res->bo->placed_size = pool_size;
++      res->bo->placed_init = (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) ?
++         D3D12_PLACED_INIT_DISCARD : D3D12_PLACED_INIT_ALIAS;
++   }
+ 
+    return true;
+ }
+@@ -502,7 +528,7 @@ d3d12_resource_create_or_place(struct d3d12_screen *screen,
+    if (templ->target == PIPE_BUFFER && !heap) {
+       ret = init_buffer(screen, res, templ);
+    } else {
+-      ret = init_texture(screen, res, templ, heap, placed_offset);
++      ret = init_texture(screen, res, templ, heap, placed_offset, true);
+    }
+ 
+    if (!ret) {
+diff --git a/src/gallium/drivers/d3d12/d3d12_resource_state.cpp b/src/gallium/drivers/d3d12/d3d12_resource_state.cpp
+index 837e216..ed4350b 100644
+--- a/src/gallium/drivers/d3d12/d3d12_resource_state.cpp
++++ b/src/gallium/drivers/d3d12/d3d12_resource_state.cpp
+@@ -24,6 +24,7 @@
+ #include "d3d12_bufmgr.h"
+ #include "d3d12_context.h"
+ #include "d3d12_format.h"
++#include "d3d12_placed.h"
+ #include "d3d12_resource.h"
+ #include "d3d12_resource_state.h"
+ #include "d3d12_screen.h"
+@@ -376,9 +377,60 @@ context_state_resolve_submission(struct d3d12_context *ctx, d3d12_bo *bo)
+    }
+ }
+ 
++/* A texture placed in a pooled heap (d3d12_placed.cpp) is initialized by the
++ * first submission that references it, ahead of everything else in the
++ * fixup command list: an aliasing barrier, and for render targets
++ * COMMON -> RENDER_TARGET, DiscardResource, -> COMMON. It was never used
++ * before, so it is in COMMON, which is also what the rest of the fixup and
++ * the already-recorded command list expect. Runs under the submit mutex, so
++ * the first submission to claim it is also the first on the queue. */
++struct placed_init_lists {
++   struct util_dynarray before;   /* D3D12_RESOURCE_BARRIER */
++   struct util_dynarray discard;  /* ID3D12Resource * */
++   struct util_dynarray after;    /* D3D12_RESOURCE_BARRIER */
++};
++
++static void
++placed_init_resolve_submission(struct placed_init_lists *lists, d3d12_bo *bo)
++{
++   if (!p_atomic_read(&bo->placed_init))
++      return;
++   uint32_t init = p_atomic_xchg(&bo->placed_init, (uint32_t)D3D12_PLACED_INIT_NONE);
++   if (init == D3D12_PLACED_INIT_NONE)
++      return;
++
++   D3D12_RESOURCE_BARRIER alias = { D3D12_RESOURCE_BARRIER_TYPE_ALIASING };
++   alias.Aliasing.pResourceBefore = nullptr;
++   alias.Aliasing.pResourceAfter = bo->res;
++   util_dynarray_append(&lists->before, alias);
++
++   if (init != D3D12_PLACED_INIT_DISCARD)
++      return;
++   const d3d12_resource_state *state = &bo->global_state;
++   for (unsigned i = 0; i < (state->homogenous ? 1 : state->num_subresources); ++i) {
++      if (get_subresource_state(state, i)->state != D3D12_RESOURCE_STATE_COMMON) {
++         assert(!"placed texture not in COMMON at its first submission");
++         return;
++      }
++   }
++
++   D3D12_RESOURCE_BARRIER barrier = { D3D12_RESOURCE_BARRIER_TYPE_TRANSITION };
++   barrier.Transition.pResource = bo->res;
++   barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
++   barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;
++   barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
++   util_dynarray_append(&lists->before, barrier);
++   util_dynarray_append(&lists->discard, bo->res);
++   barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
++   barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
++   util_dynarray_append(&lists->after, barrier);
++}
++
+ bool
+ d3d12_context_state_resolve_submission(struct d3d12_context *ctx, struct d3d12_batch *batch)
+ {
++   struct placed_init_lists placed = { UTIL_DYNARRAY_INIT, UTIL_DYNARRAY_INIT, UTIL_DYNARRAY_INIT };
++
+    util_dynarray_foreach(&ctx->recently_destroyed_bos, uint64_t, id) {
+       void *data = _mesa_hash_table_u64_search(ctx->bo_state_table, *id);
+       if (data)
+@@ -389,23 +441,38 @@ d3d12_context_state_resolve_submission(struct d3d12_context *ctx, struct d3d12_b
+    util_dynarray_clear(&ctx->recently_destroyed_bos);
+ 
+    
+-   util_dynarray_foreach(&batch->local_bos, d3d12_bo*, bo)
++   util_dynarray_foreach(&batch->local_bos, d3d12_bo*, bo) {
++      placed_init_resolve_submission(&placed, *bo);
+       context_state_resolve_submission(ctx, *bo);
+-   hash_table_foreach(batch->bos, bo_entry) 
++   }
++   hash_table_foreach(batch->bos, bo_entry) {
++      placed_init_resolve_submission(&placed, (d3d12_bo *)bo_entry->key);
+       context_state_resolve_submission(ctx, (d3d12_bo *)bo_entry->key);
+-   
++   }
+ 
+    bool needs_execute_fixup = false;
+-   if (ctx->barrier_scratch.size) {
++   if (ctx->barrier_scratch.size || placed.before.size) {
+       ID3D12GraphicsCommandList *cmdlist = ensure_state_fixup_cmdlist(ctx, batch->cmdalloc);
+       if (cmdlist) {
+-         cmdlist->ResourceBarrier(util_dynarray_num_elements(&ctx->barrier_scratch, D3D12_RESOURCE_BARRIER),
+-                                  (D3D12_RESOURCE_BARRIER *)ctx->barrier_scratch.data);
++         if (placed.before.size)
++            cmdlist->ResourceBarrier(util_dynarray_num_elements(&placed.before, D3D12_RESOURCE_BARRIER),
++                                     (D3D12_RESOURCE_BARRIER *)placed.before.data);
++         util_dynarray_foreach(&placed.discard, ID3D12Resource *, res)
++            cmdlist->DiscardResource(*res, nullptr);
++         if (placed.after.size)
++            cmdlist->ResourceBarrier(util_dynarray_num_elements(&placed.after, D3D12_RESOURCE_BARRIER),
++                                     (D3D12_RESOURCE_BARRIER *)placed.after.data);
++         if (ctx->barrier_scratch.size)
++            cmdlist->ResourceBarrier(util_dynarray_num_elements(&ctx->barrier_scratch, D3D12_RESOURCE_BARRIER),
++                                     (D3D12_RESOURCE_BARRIER *)ctx->barrier_scratch.data);
+          needs_execute_fixup = SUCCEEDED(cmdlist->Close());
+       }
+ 
+       util_dynarray_clear(&ctx->barrier_scratch);
+    }
++   util_dynarray_fini(&placed.before);
++   util_dynarray_fini(&placed.discard);
++   util_dynarray_fini(&placed.after);
+    return needs_execute_fixup;
+ }
+ 
+diff --git a/src/gallium/drivers/d3d12/d3d12_screen.cpp b/src/gallium/drivers/d3d12/d3d12_screen.cpp
+index d8df2fe..5a73510 100644
+--- a/src/gallium/drivers/d3d12/d3d12_screen.cpp
++++ b/src/gallium/drivers/d3d12/d3d12_screen.cpp
+@@ -24,6 +24,7 @@
+ #include "d3d12_screen.h"
+ 
+ #include "d3d12_bufmgr.h"
++#include "d3d12_placed.h"
+ #ifdef HAVE_GALLIUM_D3D12_GRAPHICS
+ #include "d3d12_compiler.h"
+ #include "d3d12_nir_passes.h"
+@@ -641,6 +642,7 @@ d3d12_deinit_screen(struct d3d12_screen *screen)
+       screen->readback_slab_cache_bufmgr->destroy(screen->readback_slab_cache_bufmgr);
+       screen->readback_slab_cache_bufmgr = nullptr;
+    }
++   d3d12_placed_pool_destroy(screen);
+    if (screen->bufmgr) {
+       screen->bufmgr->destroy(screen->bufmgr);
+       screen->bufmgr = nullptr;
+@@ -1757,6 +1759,8 @@ d3d12_init_screen(struct d3d12_screen *screen, IUnknown *adapter)
+    if (!screen->readback_slab_bufmgr)
+       return false;
+ 
++   d3d12_placed_pool_init(screen);
++
+ #ifdef HAVE_GALLIUM_D3D12_GRAPHICS
+    if (screen->max_feature_level >= D3D_FEATURE_LEVEL_11_0) {
+       screen->rtv_pool = d3d12_descriptor_pool_new(screen,
+diff --git a/src/gallium/drivers/d3d12/d3d12_screen.h b/src/gallium/drivers/d3d12/d3d12_screen.h
+index 4bf5dd0..c775f5f 100644
+--- a/src/gallium/drivers/d3d12/d3d12_screen.h
++++ b/src/gallium/drivers/d3d12/d3d12_screen.h
+@@ -40,6 +40,7 @@
+ #include "d3d12_common.h"
+ 
+ struct disk_cache;
++struct d3d12_placed_pool;
+ struct pb_manager;
+ struct util_dl_library;
+ 
+@@ -158,6 +159,9 @@ struct d3d12_screen {
+    /* Last memory budget/usage read by the residency code and when
+     * (os_time_get(), us), under submit_mutex; see d3d12_residency.cpp. */
+    struct d3d12_memory_info residency_mem_info;
++   /* Heaps textures are placed in instead of committed (d3d12_placed.cpp),
++    * NULL when disabled. */
++   struct d3d12_placed_pool *placed_pool;
+    int64_t residency_mem_info_time;
+    uint64_t memory_device_size_megabytes;
+    uint64_t memory_system_size_megabytes;
+diff --git a/src/gallium/drivers/d3d12/meson.build b/src/gallium/drivers/d3d12/meson.build
+index d0ad7b3..434ee4e 100644
+--- a/src/gallium/drivers/d3d12/meson.build
++++ b/src/gallium/drivers/d3d12/meson.build
+@@ -43,6 +43,7 @@ files_libd3d12 = files(
+   'd3d12_bufmgr.cpp',
+   'd3d12_context_common.cpp',
+   'd3d12_fence.cpp',
++  'd3d12_placed.cpp',
+   'd3d12_format.c',
+   'd3d12_residency.cpp',
+   'd3d12_resource.cpp',
