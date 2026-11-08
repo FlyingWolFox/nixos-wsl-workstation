@@ -636,6 +636,11 @@ in
         # session's Xwayland would otherwise crash in Mesa's zink probe (see
         # the header); the KWin unit clears this again for itself.
         export LIBGL_KOPPER_DISABLE=1
+        # Sound: krdp has no audio channel and pipewire-pulse is masked;
+        # WSLg's PulseAudio server plays on Windows. Its RDP audio link
+        # stutters at libpulse's default latency (Firefox video stalled
+        # waiting for audio, 2026-11-08); 100 ms plays smoothly.
+        export PULSE_SERVER=unix:/mnt/wslg/PulseServer PULSE_LATENCY_MSEC=100
         # GPU rendering for applications via Mesa's d3d12 driver. Read the
         # warning at gpuApps before enabling. The krdp unit pins llvmpipe
         # regardless.
@@ -655,7 +660,7 @@ in
         systemctl --user stop plasma-workspace.target graphical-session.target 2>/dev/null || true
         # Back to WSLg: a ksecretd started during the session points at its
         # displays; the next request starts it again on WSLg's.
-        systemctl --user unset-environment XAUTHORITY 2>/dev/null || true
+        systemctl --user unset-environment XAUTHORITY PULSE_SERVER PULSE_LATENCY_MSEC 2>/dev/null || true
         systemctl --user stop ksecretd.service 2>/dev/null || true
         systemctl --user start wslg-environment.service 2>/dev/null || true
         echo "plasma-rdp: session ended."
