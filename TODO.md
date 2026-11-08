@@ -96,6 +96,21 @@
   connect start with 55-61 ms gaps. Also: restarting plasma-rdp-server alone
   now crashes krdp on connect (KWin refuses zkde_screencast to it); restart
   the whole session instead.
+- **Desktop-switch slide hitch** (2026-11-08). Every slide (blur on or
+  off) has one long KWin frame early on (24-46 ms render, 80-130 ms in), krdp
+  then sees a 40-80 ms gap; the rest runs at 60 fps. KWin's main thread is
+  mostly blocked, not busy: off-CPU stacks end in
+  D3DKMTWaitForSynchronizationObjectFromCpu, d3d12_transfer_map ->
+  d3d12_reset_batch -> d3d12_fence_finish and d3d12_flush_cmdlist_and_wait
+  (Mesa d3d12 waits for the GPU on uploads/readbacks). Triggers at slide
+  start: full texture uploads of the windows coming into view
+  (st_TexSubImage via staging + blit), Breeze shadows regenerated on the CPU
+  (BoxShadowRenderer), the screencast readback. Levers: KWin renders every
+  frame twice (output + screencast), render once and blit; Mesa d3d12
+  transfers without the synchronous waits; threaded context (known to
+  corrupt with several contexts). The cold start (50-75 ms gaps on the first
+  animations after a connect) did not reproduce with a warm shader cache;
+  likely PSO compiles, verify with an empty cache.
 - **/mnt/wslg-shm gone after boot** (2026-11-07): mounted at 17:28:16, then
   WSL's init logged `RemountVirtioFs ... connect port 50004 failed 110` and
   the mount was missing an hour later (a `nixos-rebuild switch` remounted
