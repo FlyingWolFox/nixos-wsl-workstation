@@ -139,12 +139,13 @@
   problem. Also seen: the first write into each of krdp's two shared buffers
   takes 35-86 ms (first touch of the section pages; the first two frames
   of every connect only; could prefault at creation).
-- **/mnt/wslg-shm gone after boot** (2026-11-07): mounted at 17:28:16, then
-  WSL's init logged `RemountVirtioFs ... connect port 50004 failed 110` and
-  the mount was missing an hour later (a `nixos-rebuild switch` remounted
-  it). Without it RemoteApp mode has no shared buffer. Check whether WSL's
-  virtiofs remount takes ours down; maybe a path unit or a check in
-  plasma-rdp.
+- ~~**/mnt/wslg-shm gone after boot**~~ fixed 2026-11-08: WSL's init
+  unmounts it together with /mnt/c when it remounts its drives (4 minutes
+  after boot, likely the Windows login; dmesg then shows `RemountVirtioFs
+  ... connect port 50004 failed 110`) and never puts it back. Seen on two
+  boots in a row. `wslg-shm-keeper.service` waits for the unmount
+  (`findmnt --poll=umount --first-only`) and starts the mount unit again
+  (~5 s).
 - **krdp sometimes hangs on stop** (2026-10-05): after a RemoteApp session
   whose msrdc was killed, systemd killed krdp after its stop timeout and the
   unit stayed failed, so the next Plasma session had no krdp. Suspect the

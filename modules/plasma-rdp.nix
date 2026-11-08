@@ -48,7 +48,7 @@
 # it, so KWin runs on mesaGpu, which skips or drops stencil writes.
 #
 # Host-only: the agent VMs have no use for a desktop.
-{ config, lib, pkgs, ... }:
+{ config, lib, pkgs, utils, ... }:
 
 let
   # Geometry of the virtual monitor krdp asks KWin for, in pixels: the
@@ -460,6 +460,31 @@ in
       wantedBy = [ "multi-user.target" ];
     }
   ];
+  # WSL's init takes the mount down with its own drives when it remounts them
+  # (a few minutes after boot, likely the Windows login: /mnt/c and this one
+  # unmounted together, then "RemountVirtioFs ... connect port 50004 failed"
+  # in dmesg) and never puts it back. Wait for the unmount and mount it again.
+  # Mappings krdp already holds survive a detached unmount; new sessions need
+  # the mount.
+  systemd.services.wslg-shm-keeper = {
+    description = "Remount ${sharedMemoryDir} after WSL unmounts it";
+    wantedBy = [ "multi-user.target" ];
+    after = [ "${utils.escapeSystemdPath sharedMemoryDir}.mount" ];
+    path = [ pkgs.util-linux pkgs.systemd ];
+    script = ''
+      unit='${utils.escapeSystemdPath sharedMemoryDir}.mount'
+      while true; do
+        if mountpoint -q ${sharedMemoryDir}; then
+          findmnt --poll=umount --first-only --mountpoint ${sharedMemoryDir} >/dev/null || true
+          echo "${sharedMemoryDir} was unmounted"
+        fi
+        sleep 5
+        systemctl start "$unit" || true
+        mountpoint -q ${sharedMemoryDir} && echo "${sharedMemoryDir} mounted again" || sleep 25
+      done
+    '';
+    serviceConfig.Restart = "always";
+  };
 
   systemd.user.services.plasma-rdp-server = {
     description = "krdpserver streaming the Plasma session over RDP";
