@@ -62,7 +62,8 @@
   vblanks) and repeated pts across vblanks (`kwin-screencast-memfd.patch`).
   Measuring CPU: guest % varies 2x between identical runs (vCPUs land on P
   or E cores, no PMU in the VM): compare A/B runs interleaved, per frame.
-  KWin still paints the scene twice per frame (output plus screencast).
+  KWin painted the scene twice per frame (output plus screencast) until
+  2026-11-08 (kwin-skip-output-paint.patch, see the slide hitch entry).
 - **No shader cache on d3d12** (2026-11-07). Mesa's d3d12 driver has no
   disk cache (st/mesa caches nothing, no GL program binaries, Qt's cache stays
   empty), the WSL D3D12 runtime has application shader caches disabled, and
@@ -126,7 +127,19 @@
   370/358 ms, allocation calls ~530 -> ~35 each, krdp gaps >25 ms per slide
   2.3 -> 1.8 avg, largest 49-119 -> 36-78 ms; no LiveKernelEvent. Left:
   real fence waits (~280 ms, the time partly moved there) and the double
-  render. Tool: ~/rdp-work/slide-measure.sh (perf sched record +
+  render. Double render fixed 2026-11-08 (kwin-skip-output-paint.patch,
+  KWIN_SKIP_OUTPUT_PAINT=1 on the KWin unit; ~/rdp-work/render2): the
+  virtual output keeps its frame cycle but is not painted, the screencast
+  is the only render and records once per presented output frame (without
+  that lock, recordings repeated or skipped animation times: 41 repeats in
+  six slides, visible stutter at an even rate). Uprobes on composite and
+  ScreenCastStream::record, SlideEffect::prePaintScreen's presentTime per
+  pass (render2/pacing.sh). Quiet host, six slides: screencast frames one
+  vblank apart 88% -> 93%, skipped vblanks 25-28 -> 14-16, host waits 339
+  -> 252 ms, main thread composite+screencast ~1640 -> ~1250 ms. Left: the
+  start of each slide (the user sees it stutter; the first screencast
+  frames pay texture uploads of windows sliding into view, blur buffers,
+  shadows: up to ~47 ms) and fence waits (~150-200 ms). Tool: ~/rdp-work/slide-measure.sh (perf sched record +
   timehist, KRDP_SHM_TRACE for krdp gaps).
   Cold start checked 2026-11-08 (~/rdp-work/coldstart: cold-test.sh,
   analyze.py): not PSO compiles. With an empty Mesa cache KWin compiles 12

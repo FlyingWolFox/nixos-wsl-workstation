@@ -1,0 +1,99 @@
+KWin: KWIN_SKIP_OUTPUT_PAINT=1 keeps an output's frame cycle but does not
+paint it, and locks the output screencast to that cycle.
+
+Under RDP the virtual output is never looked at: its only consumer is the
+screencast, which paints the scene again into its own buffer (a
+FilteredSceneView, without the cursor). Every frame was rendered twice. With
+the variable set, prePaint, beginFrame/endFrame, presentation, frame callbacks
+(framePainted collects items per output, not per painted item) and postPaint
+still run; screenshots, blur, the magnifier and the color picker paint or
+read their own views.
+
+The screencast then is the only render, and recording it whenever its layer
+got a repaint drifted against the output's frame cycle, which is what
+advances animations: recordings repeated an animation time or skipped one
+(41 repeats in six slides), and large animations stuttered at an even
+delivery rate. With the variable set the output source records once per
+presented output frame and schedules an output frame when only its layer
+has something to show.
+
+Six desktop-switch slides, quiet host: screencast frames one vblank apart
+88% -> 93%, skipped vblanks 25-28 -> 14-16, host waits 339 -> 252 ms; KWin
+main thread in composite + screencast 1641 -> ~1250 ms.
+--- a/src/compositor.cpp
++++ b/src/compositor.cpp
+@@ -459,7 +459,15 @@ static bool renderLayer(RenderView *view, LogicalOutput *logicalOutput, BackendO
+     }
+     auto &[renderTarget, repaint] = beginInfo.value();
+     const Region bufferDamage = surfaceDamage.united(repaint).intersected(renderTarget.transformedRect());
+-    view->paint(renderTarget, view->renderOffset(), bufferDamage);
++    // KWIN_SKIP_OUTPUT_PAINT=1: outputs nobody looks at (the virtual backend
++    // under RDP, whose only consumer is the screencast, which paints the
++    // scene into its own buffer anyway) keep their frame cycle (prePaint,
++    // begin/endFrame, presentation, frame callbacks, postPaint) but are not
++    // painted, halving the compositor's rendering.
++    static const bool skipPaint = qEnvironmentVariableIntValue("KWIN_SKIP_OUTPUT_PAINT") == 1;
++    if (!skipPaint) {
++        view->paint(renderTarget, view->renderOffset(), bufferDamage);
++    }
+     return view->layer()->endFrame(bufferDamage, surfaceDamage, frame.get());
+ }
+ 
+diff --git a/src/plugins/screencast/outputscreencastsource.h b/src/plugins/screencast/outputscreencastsource.h
+--- a/src/plugins/screencast/outputscreencastsource.h
++++ b/src/plugins/screencast/outputscreencastsource.h
+@@ -52,6 +52,9 @@ private:
+     std::unique_ptr<ItemTreeView> m_cursorView;
+     bool m_active = false;
+     bool m_renderCursor = false;
++    // KWIN_SKIP_OUTPUT_PAINT: frames follow the output's frame cycle (see resume()).
++    bool m_followOutput = false;
++    bool m_framePending = false;
+ };
+ 
+ } // namespace KWin
+diff --git a/src/plugins/screencast/outputscreencastsource.cpp b/src/plugins/screencast/outputscreencastsource.cpp
+--- a/src/plugins/screencast/outputscreencastsource.cpp
++++ b/src/plugins/screencast/outputscreencastsource.cpp
+@@ -132,7 +132,29 @@ void OutputScreenCastSource::resume()
+     m_cursorView = std::make_unique<ItemTreeView>(m_sceneView.get(), Compositor::self()->scene()->cursorItem(), m_output, nullptr, nullptr);
+     m_cursorView->setExclusive(!m_renderCursor);
+ 
+-    connect(m_layer.get(), &OutputLayer::repaintScheduled, this, &OutputScreenCastSource::frame);
++    // With KWIN_SKIP_OUTPUT_PAINT the screencast is the only render of the
++    // output. Recording whenever this layer gets a repaint then drifts
++    // against the output's frame cycle, which advances animations: some
++    // recordings repeat an animation time, others skip one, so large
++    // animations stutter at an even frame rate. Record once per presented
++    // output frame instead, and make sure the output runs a frame when only
++    // this layer has something to show.
++    m_followOutput = qEnvironmentVariableIntValue("KWIN_SKIP_OUTPUT_PAINT") == 1;
++    if (m_followOutput) {
++        RenderLoop *renderLoop = m_output->backendOutput()->renderLoop();
++        connect(m_layer.get(), &OutputLayer::repaintScheduled, this, [this, renderLoop]() {
++            m_framePending = true;
++            renderLoop->scheduleRepaint();
++        });
++        connect(renderLoop, &RenderLoop::framePresented, this, [this]() {
++            if (m_framePending) {
++                m_framePending = false;
++                Q_EMIT frame();
++            }
++        });
++    } else {
++        connect(m_layer.get(), &OutputLayer::repaintScheduled, this, &OutputScreenCastSource::frame);
++    }
+     Q_EMIT frame();
+ 
+     m_active = true;
+@@ -144,7 +166,9 @@ void OutputScreenCastSource::pause()
+         return;
+     }
+ 
+-    disconnect(m_layer.get(), &OutputLayer::repaintScheduled, this, &OutputScreenCastSource::frame);
++    disconnect(m_layer.get(), &OutputLayer::repaintScheduled, this, nullptr);
++    disconnect(m_output->backendOutput()->renderLoop(), &RenderLoop::framePresented, this, nullptr);
++    m_framePending = false;
+ 
+     m_cursorView.reset();
+     m_sceneView.reset();

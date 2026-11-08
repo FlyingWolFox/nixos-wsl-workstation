@@ -143,6 +143,11 @@ let
       # texture read back into shm instead of GBM dmabufs d3d12 cannot import.
       # Qt Quick clears stencil on their FBO: safe only on mesaGpu (kwinStart).
       ./patches/kwin-qpa-texture-readback.patch
+      # The virtual output is only ever seen through the screencast, which
+      # paints the scene itself: KWIN_SKIP_OUTPUT_PAINT (KWin unit) skips
+      # painting the output, which rendered every frame a second time, and
+      # records the screencast once per output frame (animation pacing).
+      ./patches/kwin-skip-output-paint.patch
     ];
   });
   # Xwayland passes X11 windows to KWin in shared memory (-shm, no glamor).
@@ -404,6 +409,9 @@ in
       # frame slipped a vblank. Without the extension it falls back to CPU
       # timing: 2.2 ms per frame, 15 ms predicted, every frame on its vblank.
       MESA_EXTENSION_OVERRIDE = "-GL_ARB_timer_query -GL_EXT_timer_query -GL_EXT_disjoint_timer_query";
+      # Nobody looks at the virtual output; the screencast paints the scene
+      # into its own buffer. Skip the second render (kwin-skip-output-paint).
+      KWIN_SKIP_OUTPUT_PAINT = "1";
       # llvmpipe rasterizer threads, for the fallback. Measured on this
       # hybrid CPU with a continuously updating 1536x960 screen:
       # 14 threads 14 fps at 700% CPU, 8 threads 15 fps at 600%, 4 threads
