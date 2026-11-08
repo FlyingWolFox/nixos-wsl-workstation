@@ -254,6 +254,9 @@ in
               # Local: RemoteApp frames copied once, PipeWire buffer -> shared
               # window, into two buffers (full-screen motion was ~50 fps).
               ./patches/krdp-shm-single-copy.patch
+              # Local: no deadlocks when a connection closes or krdp stops
+              # (krdp hung on stop until systemd killed it).
+              ./patches/krdp-teardown-deadlocks.patch
             ];
           });
         }

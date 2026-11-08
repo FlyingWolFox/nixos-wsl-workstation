@@ -1,0 +1,206 @@
+krdp: no deadlocks when a connection closes or krdp is stopped.
+
+krdp sometimes hung on stop until systemd killed it (2026-10-05, after a
+RemoteApp session whose msrdc was killed; the next session had no krdp).
+Three ways it could block forever, each a cycle of threads waiting on
+each other:
+
+- SharedWindow::close() held its mutex while gfxredir's Close() joined the
+  channel thread, whose present-acknowledgement callback takes that mutex.
+  Now the channels are closed after the mutex is released; the callback
+  and beginWrite() see the closed window and do nothing.
+- Clipboard callbacks ran on the main thread through a
+  BlockingQueuedConnection. On SIGTERM the main thread waits in
+  ~RdpConnection for the session thread, which waits in Clipboard::close()
+  for the cliprdr thread, which waited for the main thread. Now the
+  callback waits for the main thread only until close() starts.
+- The SIGINT/SIGTERM handlers called QCoreApplication::exit() inside the
+  signal handler (not async-signal-safe: a signal arriving while that
+  thread held one of Qt's locks blocked forever). KSignalHandler delivers
+  the signal on the event loop instead.
+
+diff --git a/server/main.cpp b/server/main.cpp
+index 2d40aa4..df1a367 100644
+--- a/server/main.cpp
++++ b/server/main.cpp
+@@ -12,6 +12,7 @@
+ #include <KAboutData>
+ #include <KCrash>
+ #include <KSharedConfig>
++#include <KSignalHandler>
+ 
+ #include <qt6keychain/keychain.h>
+ 
+@@ -60,11 +61,12 @@ int main(int argc, char **argv)
+     parser.process(application);
+     about.processCommandLine(&parser);
+ 
+-    signal(SIGINT, [](int) {
+-        QCoreApplication::exit(0);
+-    });
+-
+-    signal(SIGTERM, [](int) {
++    // Not QCoreApplication::exit() in a signal handler: it takes Qt's locks,
++    // and a signal arriving while one is held left krdp hung until systemd
++    // killed it. KSignalHandler delivers the signal on the event loop.
++    KSignalHandler::self()->watchSignal(SIGINT);
++    KSignalHandler::self()->watchSignal(SIGTERM);
++    QObject::connect(KSignalHandler::self(), &KSignalHandler::signalReceived, &application, [](int) {
+         QCoreApplication::exit(0);
+     });
+ 
+diff --git a/src/Clipboard.cpp b/src/Clipboard.cpp
+index 3d87494..73e8f8c 100644
+--- a/src/Clipboard.cpp
++++ b/src/Clipboard.cpp
+@@ -4,6 +4,12 @@
+ 
+ #include "Clipboard.h"
+ 
++#include <atomic>
++#include <chrono>
++#include <condition_variable>
++#include <memory>
++#include <mutex>
++
+ #include <freerdp/freerdp.h>
+ #include <freerdp/peer.h>
+ #include <freerdp/server/cliprdr.h>
+@@ -40,6 +46,8 @@ public:
+     CliprdrServerContextPtr clipContext = CliprdrServerContextPtr(nullptr, cliprdr_server_context_free);
+ 
+     bool enabled = false;
++    // Set by close() before Stop() joins the channel thread.
++    std::atomic_bool closing = false;
+     const QMimeData *serverData = nullptr;
+     QString offeredText; // last text offered to the client
+     std::unique_ptr<QMimeData> clientData;
+@@ -54,16 +62,40 @@ public:
+     template<auto func>
+     inline static UINT processInMainThread(Clipboard *clipboard, function_arg_trait<decltype(func)>::argument_t packet)
+     {
+-        uint32_t channelState;
++        // Not a BlockingQueuedConnection: at shutdown the main thread waits
++        // for the session thread, which waits in close() for this channel
++        // thread, which would wait for the main thread forever. Once closing,
++        // stop waiting; the call is then skipped and the packet (valid only
++        // while this thread waits) never touched.
++        struct Call {
++            std::mutex mutex;
++            std::condition_variable done;
++            bool finished = false;
++            bool cancelled = false;
++            UINT result = CHANNEL_RC_OK;
++        };
++        auto call = std::make_shared<Call>();
+         QMetaObject::invokeMethod(
+             clipboard,
+-            [clipboard](function_arg_trait<decltype(func)>::argument_t packet) {
+-                return ((*clipboard->d).*func)(packet);
++            [clipboard, call, packet]() {
++                std::lock_guard lock(call->mutex);
++                if (call->cancelled) {
++                    return;
++                }
++                call->result = ((*clipboard->d).*func)(packet);
++                call->finished = true;
++                call->done.notify_all();
+             },
+-            Qt::BlockingQueuedConnection,
+-            qReturnArg(channelState),
+-            packet);
+-        return channelState;
++            Qt::QueuedConnection);
++        std::unique_lock lock(call->mutex);
++        while (!call->finished) {
++            if (clipboard->d->closing) {
++                call->cancelled = true;
++                return CHANNEL_RC_OK;
++            }
++            call->done.wait_for(lock, std::chrono::milliseconds(50));
++        }
++        return call->result;
+     }
+ 
+     static UINT clientFormatList(CliprdrServerContext *context, const CLIPRDR_FORMAT_LIST *formatList)
+@@ -149,6 +181,7 @@ void Clipboard::close()
+         return;
+     }
+ 
++    d->closing = true;
+     if (d->clipContext->Stop(d->clipContext.get())) {
+         qCWarning(KRDP) << "Could not stop Clipboard context";
+         return;
+diff --git a/src/SharedWindow.cpp b/src/SharedWindow.cpp
+index 6df1273..c3079c7 100644
+--- a/src/SharedWindow.cpp
++++ b/src/SharedWindow.cpp
+@@ -8,6 +8,7 @@
+ #include <condition_variable>
+ #include <cstring>
+ #include <mutex>
++#include <utility>
+ 
+ #include <fcntl.h>
+ #include <sys/mman.h>
+@@ -246,8 +247,8 @@ static UINT redirPresentAck(GfxRedirServerContext *context, const GFXREDIR_PRESE
+ {
+     auto d = static_cast<SharedWindow::Private *>(context->custom);
+     std::lock_guard lock(d->mutex);
+-    if (ack->presentId != d->presentId || d->inFlight < 0) {
+-        return CHANNEL_RC_OK; // an older present, already taken as done
++    if (!d->redir || ack->presentId != d->presentId || d->inFlight < 0) {
++        return CHANNEL_RC_OK; // closing, or an older present, already taken as done
+     }
+     const double latency = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - d->presentTime).count();
+     d->statsAcks++;
+@@ -470,6 +471,9 @@ void SharedWindow::Private::sendWindow(bool create)
+ 
+ int SharedWindow::Private::beginWrite(const QSize &frameSize)
+ {
++    if (!redir) {
++        return -1; // closed
++    }
+     if (frameSize != size) {
+         if (!allocate(frameSize)) {
+             return -1;
+@@ -622,20 +626,27 @@ void SharedWindow::close()
+         std::lock_guard lock(d->sinkHandle->mutex); // waits for a takeFrame() in progress
+         d->sinkHandle->window = nullptr;
+     }
+-    std::lock_guard lock(d->mutex);
+-    if (d->redir) {
++    GfxRedirServerContext *redir;
++    RailServerContext *rail;
++    {
++        std::lock_guard lock(d->mutex);
+         d->release();
+-        (void)d->redir->Close(d->redir);
+-        gfxredir_server_context_free(d->redir);
+-        d->redir = nullptr;
+-    }
+-    if (d->rail) {
+-        d->rail->Stop(d->rail);
+-        rail_server_context_free(d->rail);
+-        d->rail = nullptr;
++        redir = std::exchange(d->redir, nullptr);
++        rail = std::exchange(d->rail, nullptr);
++        d->inFlight = d->pending = -1;
++        d->handshake = false;
++        d->redirReady = false;
++    }
++    // Close() and Stop() join the channel threads, whose callbacks take the
++    // mutex (an acknowledgement in flight): not with it held, or krdp hangs.
++    if (redir) {
++        (void)redir->Close(redir);
++        gfxredir_server_context_free(redir);
++    }
++    if (rail) {
++        rail->Stop(rail);
++        rail_server_context_free(rail);
+     }
+-    d->handshake = false;
+-    d->redirReady = false;
+ }
+ 
+ }

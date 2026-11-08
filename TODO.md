@@ -180,9 +180,19 @@
   (~5 s).
 - **krdp sometimes hangs on stop** (2026-10-05): after a RemoteApp session
   whose msrdc was killed, systemd killed krdp after its stop timeout and the
-  unit stayed failed, so the next Plasma session had no krdp. Suspect the
-  SharedWindow/RAIL teardown or the submission thread waiting for a present
-  ack.
+  unit stayed failed, so the next Plasma session had no krdp. Fixed by
+  reading, 2026-11-08 (krdp-teardown-deadlocks.patch): three cycles that
+  could block forever. SharedWindow::close() held its mutex while gfxredir's
+  Close() joined the channel thread (ack callback takes the mutex);
+  clipboard callbacks went to the main thread with BlockingQueuedConnection
+  while, on SIGTERM, the main thread joins the session thread, which joins
+  the cliprdr thread; the SIGTERM handler called QCoreApplication::exit()
+  inside the signal handler (now KSignalHandler). Not reproduced, before or
+  after: ~/rdp-work/robust/stress.sh (msrdc force-killed mid-animation,
+  reconnect, SIGTERM with a client connected; gdb stacks if stuck) ran 24
+  kills + 6 stops on the old build and 12 + 4 on the new one, all clean,
+  stops 0.2-0.45 s. msrdc reconnect into a running session works (36/36).
+  Left: sleep/resume.
 - **Own paravirtualized GPU via API remoting (idea, 2026-10-05).** With the
   shared-memory sections working, forward Vulkan (and GL through Zink) to a
   Windows process instead of using Intel's Linux D3D12 user driver (the
