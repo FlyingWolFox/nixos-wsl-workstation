@@ -44,6 +44,7 @@ static BOOL g_metaDown;        // Meta held while Plasma had focus
 // krdp, TAKEN_LOCAL was handled here (Meta+Shift+Down).
 enum { NOT_TAKEN, TAKEN_FORWARDED, TAKEN_LOCAL };
 static BYTE g_taken[256];
+static UINT16 g_takenScan[256], g_takenFlags[256]; // of TAKEN_FORWARDED keys
 static HHOOK g_hook;
 // Our own record of which keys are held: keys we take never reach Windows'
 // key state, so GetAsyncKeyState() would miss e.g. Shift pressed after Meta.
@@ -184,6 +185,18 @@ static LRESULT CALLBACK hook(int code, WPARAM wParam, LPARAM lParam)
         // Ctrl+Alt+Home never arrives, msrdc keeps its own hotkeys). As a
         // system command, like a user minimize, so msrdc tells krdp.
         logmsg("Meta+Shift+Down: minimize");
+        // Modifiers pressed before Meta went to krdp through msrdc; their
+        // key-ups will go to whatever window comes up next. Release them in
+        // Plasma now, or KWin keeps them held (Shift stuck, 2026-11-08).
+        static const struct { BYTE vk; UINT16 scan, flags; } mods[] = {
+            { VK_LSHIFT, 0x2a, 0 }, { VK_RSHIFT, 0x36, 0 },
+            { VK_LCONTROL, 0x1d, 0 }, { VK_RCONTROL, 0x1d, KBD_FLAGS_EXTENDED },
+            { VK_LMENU, 0x38, 0 }, { VK_RMENU, 0x38, KBD_FLAGS_EXTENDED },
+        };
+        for (int i = 0; i < (int)(sizeof(mods) / sizeof(mods[0])); i++) {
+            if (g_down[mods[i].vk] && g_taken[mods[i].vk] == NOT_TAKEN)
+                enqueue(mods[i].scan, mods[i].flags | KBD_FLAGS_RELEASE);
+        }
         PostMessageW(g_plasma, WM_SYSCOMMAND, SC_MINIMIZE, 0);
         g_taken[vk] = TAKEN_LOCAL;
         return 1;
@@ -197,6 +210,8 @@ static LRESULT CALLBACK hook(int code, WPARAM wParam, LPARAM lParam)
     if (!take)
         return CallNextHookEx(g_hook, code, wParam, lParam);
     g_taken[vk] = TAKEN_FORWARDED;
+    g_takenScan[vk] = (UINT16)(k->scanCode & 0xff);
+    g_takenFlags[vk] = (k->flags & LLKHF_EXTENDED) ? KBD_FLAGS_EXTENDED : 0;
     forward(k);
     return 1;
 }
@@ -351,6 +366,14 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show)
         }
     }
     UnhookWindowsHookEx(g_hook);
+    // Keys we took and still hold would stay pressed in Plasma: release
+    // them (krdp also does on disconnect) and give the sender a moment.
+    for (int vk = 0; vk < 256; vk++) {
+        if (g_taken[vk] == TAKEN_FORWARDED)
+            enqueue(g_takenScan[vk], g_takenFlags[vk] | KBD_FLAGS_RELEASE);
+    }
+    for (int i = 0; i < 25 && g_tail != g_head; i++)
+        Sleep(20);
     ReleaseMutex(mutex);
     return 0;
 }

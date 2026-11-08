@@ -192,7 +192,21 @@
   reconnect, SIGTERM with a client connected; gdb stacks if stuck) ran 24
   kills + 6 stops on the old build and 12 + 4 on the new one, all clean,
   stops 0.2-0.45 s. msrdc reconnect into a running session works (36/36).
-  Left: sleep/resume.
+  Sleep/resume (2026-11-08, laptop slept then hibernated): msrdc logs off
+  before sleep, krdp closes cleanly, the VM pauses, plasma-rdp-connect
+  afterwards works. ~/rdp-work/robust/sleepwatch.sh logs state across it.
+- ~~**Shift stuck after Shift+Meta+Down**~~ fixed 2026-11-08
+  (krdp-release-held-keys.patch, plasma-keys.c). Shift pressed before Meta
+  went through msrdc, its release to the next Windows window after the
+  minimize; KWin tracks keys per fake-input device and drops releases of
+  keys a device does not hold, and krdp neither released keys nor destroyed
+  a connection's device (fake-input v4), so taps and reconnects could not
+  clear it (wev showed `depressed: Shift`). Now krdp releases a session's
+  held keys on close, on the client's Synchronize event, on RAIL
+  deactivate and on keys-helper disconnect, and destroys its fake-input
+  device (v5); plasma-keys releases untaken modifiers before the minimize
+  and its taken keys on exit. Checked with wev (`-f wl_keyboard`, modifiers
+  on focus) after Shift+Meta+Down and after msrdc killed with Shift held.
 - **Own paravirtualized GPU via API remoting (idea, 2026-10-05).** With the
   shared-memory sections working, forward Vulkan (and GL through Zink) to a
   Windows process instead of using Intel's Linux D3D12 user driver (the

@@ -257,6 +257,9 @@ in
               # Local: no deadlocks when a connection closes or krdp stops
               # (krdp hung on stop until systemd killed it).
               ./patches/krdp-teardown-deadlocks.patch
+              # Local: keys held when a connection ends or msrdc loses focus
+              # are released (Shift stayed stuck after Shift+Meta+Down).
+              ./patches/krdp-release-held-keys.patch
             ];
           });
         }
