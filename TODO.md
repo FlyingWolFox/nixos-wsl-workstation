@@ -80,9 +80,9 @@
 - ~~**Full-screen animations at ~50 fps**~~ fixed 2026-11-07:
   krdp-shm-single-copy.patch + kpipewire-raw-frame-sink.patch (one copy
   PipeWire buffer -> two shared buffers, ~1 ms per full frame, presents
-  16-17 ms apart, krdp ~0.17 s CPU for four full-screen animations). Still
-  open: the first animations after a connect start with 50-75 ms gaps,
-  upstream of krdp. History: (2026-11-07). KWin renders a clean
+  16-17 ms apart, krdp ~0.17 s CPU for four full-screen animations). The
+  "cold start" (first animations after a connect) is closed, see the slide
+  hitch entry. History: (2026-11-07). KWin renders a clean
   60 Hz (perf CSV), its screencast never lacked a buffer nor waited on a
   readback (instrumented plugin, ~/rdp-work/kwin-screencast-instr.patch),
   but krdp presents full-screen frames every 19-20 ms: per 9 MB frame
@@ -117,9 +117,17 @@
   find what is allocated per frame and pool it) and real fence waits
   (~210 ms). Tool: ~/rdp-work/slide-measure.sh (perf sched record +
   timehist, KRDP_SHM_TRACE for krdp gaps).
-  The cold start (50-75 ms gaps on the first
-  animations after a connect) did not reproduce with a warm shader cache;
-  likely PSO compiles, verify with an empty cache.
+  Cold start checked 2026-11-08 (~/rdp-work/coldstart: cold-test.sh,
+  analyze.py): not PSO compiles. With an empty Mesa cache KWin compiles 12
+  PSOs (5-15 ms each), 3 at session start and the rest within 0.6 s of the
+  first frame of a connect, none during animations; a reconnect in a running
+  session compiles none. Warm, empty, early (animations right after a connect)
+  and reconnect runs all look alike: at most one 52-57 ms gap in the first
+  minimize, then clean; slides 40-110 ms as above in every case. So it's the
+  same long KWin frame at animation start as the slide hitch, not a separate
+  problem. Also seen: the first write into each of krdp's two shared buffers
+  takes 35-86 ms (first touch of the section pages; the first two frames
+  of every connect only; could prefault at creation).
 - **/mnt/wslg-shm gone after boot** (2026-11-07): mounted at 17:28:16, then
   WSL's init logged `RemountVirtioFs ... connect port 50004 failed 110` and
   the mount was missing an hour later (a `nixos-rebuild switch` remounted
