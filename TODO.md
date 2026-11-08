@@ -108,7 +108,16 @@
   (BoxShadowRenderer), the screencast readback. Levers: KWin renders every
   frame twice (output + screencast), render once and blit; Mesa d3d12
   transfers without the synchronous waits; threaded context (known to
-  corrupt with several contexts). The cold start (50-75 ms gaps on the first
+  corrupt with several contexts). 2026-11-08, perf sched: the waits are
+  mostly host round trips (every D3DKMT call is a VM bus message): budget
+  queries per batch were the largest part, fixed by
+  mesa-d3d12-memory-info-cache.patch (host waits per 6 slides 1042 -> ~550
+  ms, longest stall 28 -> ~10 ms, krdp gaps >25 ms per slide 5-9 -> 1-4).
+  Left: ~500 create/destroy_allocation (+map_gpu_va) per 6 slides (~300 ms;
+  find what is allocated per frame and pool it) and real fence waits
+  (~210 ms). Tool: ~/rdp-work/slide-measure.sh (perf sched record +
+  timehist, KRDP_SHM_TRACE for krdp gaps).
+  The cold start (50-75 ms gaps on the first
   animations after a connect) did not reproduce with a warm shader cache;
   likely PSO compiles, verify with an empty cache.
 - **/mnt/wslg-shm gone after boot** (2026-11-07): mounted at 17:28:16, then

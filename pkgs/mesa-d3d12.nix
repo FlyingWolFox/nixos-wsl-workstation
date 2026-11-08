@@ -27,6 +27,8 @@
     # Disk cache and cached pipeline states: nothing else caches compiled
     # shaders under WSL (see the patch header).
     ../modules/patches/mesa-d3d12-pso-cache.patch
+    # Budget queries are host round trips under WSL; at most every 100 ms.
+    ../modules/patches/mesa-d3d12-memory-info-cache.patch
   ] ++ lib.optional experiments ../modules/patches/mesa-d3d12-experiment-switches.patch;
 
   # Later -D options override nixpkgs' earlier ones (same set the dev tree

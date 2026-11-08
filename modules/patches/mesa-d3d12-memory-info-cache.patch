@@ -1,0 +1,68 @@
+Mesa d3d12: read the memory budget at most every 100 ms in the residency code.
+
+Under WSL (GPU paravirtualization) every D3DKMT call is a synchronous round
+trip to the Windows host over the VM bus, and the memory info query makes two
+(local and non-local segment). d3d12_process_batch_residency() queried it for
+every batch: in KWin during six desktop-switch slides, 2270 queries took 279
+ms of the main thread (~0.12 ms each), with the worst ones at 3-11 ms each
+while the host was busy at the start of each slide, the largest single part
+of the slide's hitch. The budget changes slowly; the make-resident loop still
+reads it fresh (and updates the cache), and a trim notification invalidates it.
+Applies after mesa-d3d12-pso-cache.patch (d3d12_screen.h).
+
+diff --git a/src/gallium/drivers/d3d12/d3d12_residency.cpp b/src/gallium/drivers/d3d12/d3d12_residency.cpp
+index 2093f16..df202ba 100644
+--- a/src/gallium/drivers/d3d12/d3d12_residency.cpp
++++ b/src/gallium/drivers/d3d12/d3d12_residency.cpp
+@@ -163,8 +163,17 @@ gather_base_bos(struct d3d12_screen *screen, set *base_bo_set, struct d3d12_bo *
+ void
+ d3d12_process_batch_residency(struct d3d12_screen *screen, struct d3d12_batch *batch)
+ {
+-   d3d12_memory_info mem_info;
+-   screen->get_memory_info(screen, &mem_info);
++   /* Under WSL every memory info query is a round trip to the host over the
++    * VM bus (two per call: local and non-local), ~0.1 ms each and up to 10 ms
++    * while the host is busy, and this ran for every batch (~200 per second
++    * in a compositor). The budget changes slowly; usage changes from making
++    * resources resident are read fresh in the loop below. */
++   const int64_t now_us = os_time_get();
++   if (now_us - screen->residency_mem_info_time > 100000) {
++      screen->get_memory_info(screen, &screen->residency_mem_info);
++      screen->residency_mem_info_time = now_us;
++   }
++   d3d12_memory_info mem_info = screen->residency_mem_info;
+ 
+    uint64_t completed_fence_value = screen->fence->GetCompletedValue();
+    uint64_t pending_fence_value = screen->fence_value + 1;
+@@ -198,6 +207,8 @@ d3d12_process_batch_residency(struct d3d12_screen *screen, struct d3d12_batch *b
+    while (true) {
+       /* Refresh memory stats */
+       screen->get_memory_info(screen, &mem_info);
++      screen->residency_mem_info = mem_info;
++      screen->residency_mem_info_time = os_time_get();
+ 
+       int64_t available_memory = (int64_t)mem_info.budget - (int64_t)mem_info.usage;
+ 
+@@ -331,6 +342,7 @@ static void APIENTRY d3d12_residency_periodic_trim_callback(const D3D12_TRIM_NOT
+       }
+    }
+ 
++   screen->residency_mem_info_time = 0; /* trimmed: read again */
+    mtx_unlock(&screen->submit_mutex);
+ }
+ 
+diff --git a/src/gallium/drivers/d3d12/d3d12_screen.h b/src/gallium/drivers/d3d12/d3d12_screen.h
+index 517907c..4bf5dd0 100644
+--- a/src/gallium/drivers/d3d12/d3d12_screen.h
++++ b/src/gallium/drivers/d3d12/d3d12_screen.h
+@@ -155,6 +155,10 @@ struct d3d12_screen {
+     * plus compiled pipeline states (d3d12_pipeline_state.cpp). NULL when
+     * disabled (MESA_SHADER_CACHE_DISABLE). */
+    struct disk_cache *disk_cache;
++   /* Last memory budget/usage read by the residency code and when
++    * (os_time_get(), us), under submit_mutex; see d3d12_residency.cpp. */
++   struct d3d12_memory_info residency_mem_info;
++   int64_t residency_mem_info_time;
+    uint64_t memory_device_size_megabytes;
+    uint64_t memory_system_size_megabytes;
+    float timestamp_multiplier;
