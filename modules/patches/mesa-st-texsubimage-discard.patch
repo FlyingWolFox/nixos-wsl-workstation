@@ -1,0 +1,27 @@
+st/mesa: discard the fresh temporary texture of blit-based TexSubImage.
+The temporary source texture is created for the upload and mapped and
+written whole, but was mapped with PIPE_MAP_WRITE | PIPE_MAP_UNSYNCHRONIZED
+only. A driver that maps textures through a staging copy (d3d12) then
+preserves the undefined contents: it copies the texture into the staging
+buffer and waits for the GPU to go idle, on every BGRA upload into an RGBA8
+texture (all of KWin's window and decoration uploads): ~200 ms of waits in
+the first 200 ms of six desktop-switch slides. PIPE_MAP_DISCARD_WHOLE_RESOURCE
+says what is true and skips both. Readback-checked (tex-churn): no
+mismatches, 4.1 -> 2.8 ms per frame.
+diff --git a/src/mesa/state_tracker/st_cb_texture.c b/src/mesa/state_tracker/st_cb_texture.c
+index c36dead..921e5b9 100644
+--- a/src/mesa/state_tracker/st_cb_texture.c
++++ b/src/mesa/state_tracker/st_cb_texture.c
+@@ -2330,7 +2330,11 @@ st_TexSubImage(struct gl_context *ctx, GLuint dims,
+       height = 1;
+    }
+ 
+-   map = pipe_texture_map_3d(pipe, src, 0, PIPE_MAP_WRITE | PIPE_MAP_UNSYNCHRONIZED, 0, 0, 0,
++   /* src was just created and is mapped and written whole: discard it, or a
++    * driver that maps textures through a staging copy (d3d12) first reads
++    * the undefined contents back and waits for the GPU to go idle. */
++   map = pipe_texture_map_3d(pipe, src, 0, PIPE_MAP_WRITE | PIPE_MAP_UNSYNCHRONIZED |
++                             PIPE_MAP_DISCARD_WHOLE_RESOURCE, 0, 0, 0,
+                               width, height, depth, &transfer);
+    if (!map) {
+       _mesa_unmap_teximage_pbo(ctx, unpack);

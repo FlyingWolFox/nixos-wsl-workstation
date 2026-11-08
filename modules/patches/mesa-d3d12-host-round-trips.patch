@@ -1,0 +1,229 @@
+Mesa d3d12: fewer synchronous host round trips (WSL).
+Under WSL every D3DKMT call is a synchronous message to the Windows host,
+~0.1-0.2 ms when idle and several ms while the host is busy, which it is at
+the start of every window animation. Three sources in KWin's frame path
+(six desktop-switch slides, KWin main thread host waits ~250 -> ~10 ms
+together with mesa-st-texsubimage-discard.patch):
+- Fences: every submission created an eventfd and armed it with
+  SetEventOnCompletion (~650 calls per six slides, up to 4 ms), although
+  nearly all fences are only polled with GetCompletedValue. The event is now
+  created and armed only when somebody has to block on the fence.
+- Buffer cache: freed buffers stayed cached ~1 s, so the big upload staging
+  buffers were destroyed and re-created (create, map GPU VA, make resident,
+  lock, destroy: one destroy took 8 ms) at the start of every animation
+  more than a second after the last. D3D12_BUFFER_CACHE_MS, default 10 s
+  (still capped at 512 MB).
+- Residency: the budget is read at most every second (was 100 ms, ~20 host
+  calls a second), and the make-resident loop uses a recent reading when
+  there is far more room than needed (it read fresh for every new buffer).
+Applies after mesa-d3d12-placed-textures.patch.
+diff --git a/src/gallium/drivers/d3d12/d3d12_fence.cpp b/src/gallium/drivers/d3d12/d3d12_fence.cpp
+index b245dc3..4bfb9f1 100644
+--- a/src/gallium/drivers/d3d12/d3d12_fence.cpp
++++ b/src/gallium/drivers/d3d12/d3d12_fence.cpp
+@@ -34,9 +34,11 @@
+ static void
+ destroy_fence(struct d3d12_fence *fence)
+ {
+-   if (fence->type == PIPE_FD_TYPE_NATIVE_SYNC)
+-      d3d12_fence_close_event(fence->event, fence->event_fd);
+-   else
++   if (fence->type == PIPE_FD_TYPE_NATIVE_SYNC) {
++      if (fence->event_armed)
++         d3d12_fence_close_event(fence->event, fence->event_fd);
++      simple_mtx_destroy(&fence->event_lock);
++   } else
+       fence->cmdqueue_fence->Release();
+    FREE(fence);
+ }
+@@ -75,18 +77,12 @@ d3d12_create_fence_raw(ID3D12Fence *fence, uint64_t value)
+    ret->type = PIPE_FD_TYPE_NATIVE_SYNC;
+    ret->cmdqueue_fence = fence;
+    ret->value = value;
+-   ret->event = d3d12_fence_create_event(&ret->event_fd);
++   ret->event_fd = -1;
+    ret->signaled = false;
+-
+-   if (FAILED(fence->SetEventOnCompletion(value, ret->event)))
+-      goto fail;
++   simple_mtx_init(&ret->event_lock, mtx_plain);
+ 
+    pipe_reference_init(&ret->reference, 1);
+    return ret;
+-
+-fail:
+-   destroy_fence(ret);
+-   return NULL;
+ }
+ 
+ struct d3d12_fence *
+@@ -147,8 +143,26 @@ d3d12_fence_finish(struct d3d12_fence *fence, uint64_t timeout_ns)
+       return true;
+ 
+    bool complete = fence->cmdqueue_fence->GetCompletedValue() >= fence->value;
+-   if (!complete && timeout_ns)
+-      complete = d3d12_fence_wait_event(fence->event, fence->event_fd, timeout_ns);
++   if (!complete && timeout_ns) {
++      simple_mtx_lock(&fence->event_lock);
++      if (!fence->event_armed) {
++         HANDLE event = d3d12_fence_create_event(&fence->event_fd);
++         if (SUCCEEDED(fence->cmdqueue_fence->SetEventOnCompletion(fence->value, event))) {
++            fence->event = event;
++            fence->event_armed = true;
++         } else {
++            d3d12_fence_close_event(event, fence->event_fd);
++            fence->event_fd = -1;
++         }
++      }
++      const bool armed = fence->event_armed;
++      simple_mtx_unlock(&fence->event_lock);
++
++      if (armed)
++         complete = d3d12_fence_wait_event(fence->event, fence->event_fd, timeout_ns);
++      else if (timeout_ns == OS_TIMEOUT_INFINITE)
++         complete = SUCCEEDED(fence->cmdqueue_fence->SetEventOnCompletion(fence->value, nullptr));
++   }
+ 
+    fence->signaled = complete;
+    return complete;
+diff --git a/src/gallium/drivers/d3d12/d3d12_fence.h b/src/gallium/drivers/d3d12/d3d12_fence.h
+index d6200cd..910588e 100644
+--- a/src/gallium/drivers/d3d12/d3d12_fence.h
++++ b/src/gallium/drivers/d3d12/d3d12_fence.h
+@@ -25,6 +25,7 @@
+ #define D3D12_FENCE_H
+ 
+ #include "util/u_inlines.h"
++#include "util/simple_mtx.h"
+ 
+ #include "d3d12_common.h"
+ 
+@@ -89,6 +90,13 @@ struct d3d12_fence {
+    pipe_fd_type type;
+ 
+    // The below fields are only valid if type == PIPE_FD_TYPE_NATIVE_SYNC
++   // The completion event is created and armed (SetEventOnCompletion) only
++   // when somebody has to block on the fence: under WSL arming it is a
++   // synchronous host round trip, and it was made for every submission
++   // (~650 per six desktop-switch slides in KWin, up to 4 ms each), while
++   // nearly all fences are only ever polled with GetCompletedValue.
++   simple_mtx_t event_lock;
++   bool event_armed;
+    HANDLE event;
+    int event_fd;
+    uint64_t value;
+diff --git a/src/gallium/drivers/d3d12/d3d12_residency.cpp b/src/gallium/drivers/d3d12/d3d12_residency.cpp
+index 6b8fb55..36bd29b 100644
+--- a/src/gallium/drivers/d3d12/d3d12_residency.cpp
++++ b/src/gallium/drivers/d3d12/d3d12_residency.cpp
+@@ -161,6 +161,11 @@ gather_base_bos(struct d3d12_screen *screen, set *base_bo_set, struct d3d12_bo *
+    base_bo->last_used_periodic_notification_index = screen->periodic_trim_notification_index;
+ }
+ 
++/* How old the cached memory budget/usage may get. 100 ms still made ~20
++ * host calls a second, up to 7 ms each while the host was busy at the
++ * start of an animation; a trim notification invalidates it anyway. */
++static const int64_t residency_mem_info_max_age_us = 1000000;
++
+ void
+ d3d12_process_batch_residency(struct d3d12_screen *screen, struct d3d12_batch *batch)
+ {
+@@ -170,7 +175,7 @@ d3d12_process_batch_residency(struct d3d12_screen *screen, struct d3d12_batch *b
+     * in a compositor). The budget changes slowly; usage changes from making
+     * resources resident are read fresh in the loop below. */
+    const int64_t now_us = os_time_get();
+-   if (now_us - screen->residency_mem_info_time > 100000) {
++   if (now_us - screen->residency_mem_info_time > residency_mem_info_max_age_us) {
+       screen->get_memory_info(screen, &screen->residency_mem_info);
+       screen->residency_mem_info_time = now_us;
+    }
+@@ -204,15 +209,28 @@ d3d12_process_batch_residency(struct d3d12_screen *screen, struct d3d12_batch *b
+ 
+    uint64_t residency_fence_value_snapshot = screen->residency_fence_value;
+ 
++   /* New committed resources start evicted, so every new buffer passes
++    * through here, and each pass read the budget fresh (two host round
++    * trips), at the start of every window animation. With a recent reading
++    * and far more room than needed, the cached one does; what we make
++    * resident is added to it so it stays conservative. Any shortage reads it
++    * fresh again. */
++   const int64_t cache_headroom = 256ll << 20;
++   bool trust_cached_info =
++      now_us - screen->residency_mem_info_time <= residency_mem_info_max_age_us &&
++      (int64_t)mem_info.budget - (int64_t)mem_info.usage > (int64_t)size_to_make_resident + cache_headroom;
++
+    struct set_entry *entry = _mesa_set_next_entry(base_bo_set, nullptr);
+    uint64_t batch_memory_size = 0;
+    unsigned batch_count = 0;
+    ID3D12Pageable *to_make_resident[residency_batch_size];
+    while (true) {
+       /* Refresh memory stats */
+-      screen->get_memory_info(screen, &mem_info);
+-      screen->residency_mem_info = mem_info;
+-      screen->residency_mem_info_time = os_time_get();
++      if (!trust_cached_info) {
++         screen->get_memory_info(screen, &mem_info);
++         screen->residency_mem_info = mem_info;
++         screen->residency_mem_info_time = os_time_get();
++      }
+ 
+       int64_t available_memory = (int64_t)mem_info.budget - (int64_t)mem_info.usage;
+ 
+@@ -241,8 +259,13 @@ d3d12_process_batch_residency(struct d3d12_screen *screen, struct d3d12_batch *b
+                        (unsigned long long)batch_memory_size, (unsigned long long)(screen->residency_fence_value + 1));
+             hr = screen->dev->EnqueueMakeResident(D3D12_RESIDENCY_FLAG_NONE, batch_count, to_make_resident,
+                screen->residency_fence, screen->residency_fence_value + 1);
+-            if (SUCCEEDED(hr))
++            if (SUCCEEDED(hr)) {
+                ++screen->residency_fence_value;
++               if (trust_cached_info) {
++                  mem_info.usage += batch_memory_size;
++                  screen->residency_mem_info.usage += batch_memory_size;
++               }
++            }
+          }
+ 
+          if (SUCCEEDED(hr)) {
+@@ -264,6 +287,7 @@ d3d12_process_batch_residency(struct d3d12_screen *screen, struct d3d12_batch *b
+             break;
+          }
+ 
++         trust_cached_info = false;
+          evict_to_fence_or_budget(screen, oldest_resident_bo->last_used_fence, mem_info.usage + size_to_make_resident, mem_info.budget);
+          continue;
+       }
+diff --git a/src/gallium/drivers/d3d12/d3d12_screen.cpp b/src/gallium/drivers/d3d12/d3d12_screen.cpp
+index 5a73510..f66c678 100644
+--- a/src/gallium/drivers/d3d12/d3d12_screen.cpp
++++ b/src/gallium/drivers/d3d12/d3d12_screen.cpp
+@@ -1732,11 +1732,19 @@ d3d12_init_screen(struct d3d12_screen *screen, IUnknown *adapter)
+    if (!screen->bufmgr)
+       return false;
+ 
+-   screen->cache_bufmgr = pb_cache_manager_create(screen->bufmgr, 0xfffff, 2, 0, 512 * 1024 * 1024);
++   /* How long freed buffers stay cached for reuse. Upstream ~1 s
++    * (0xfffff us). Under WSL creating a buffer costs host round trips
++    * (create, map GPU VA, make resident, lock) and destroying one more; KWin
++    * re-creates its big upload staging buffers at the start of every window
++    * animation that comes more than a second after the last, right when the
++    * host is busiest (one destroy took 8 ms). D3D12_BUFFER_CACHE_MS, default
++    * 10 s; the cache stays capped at 512 MB. */
++   const unsigned cache_usecs = (unsigned)debug_get_num_option("D3D12_BUFFER_CACHE_MS", 10000) * 1000;
++   screen->cache_bufmgr = pb_cache_manager_create(screen->bufmgr, cache_usecs, 2, 0, 512 * 1024 * 1024);
+    if (!screen->cache_bufmgr)
+       return false;
+ 
+-   screen->slab_cache_bufmgr = pb_cache_manager_create(screen->bufmgr, 0xfffff, 2, 0, 512 * 1024 * 1024);
++   screen->slab_cache_bufmgr = pb_cache_manager_create(screen->bufmgr, cache_usecs, 2, 0, 512 * 1024 * 1024);
+    if (!screen->slab_cache_bufmgr)
+       return false;
+ 
+@@ -1747,7 +1755,7 @@ d3d12_init_screen(struct d3d12_screen *screen, IUnknown *adapter)
+    if (!screen->slab_bufmgr)
+       return false;
+    
+-   screen->readback_slab_cache_bufmgr = pb_cache_manager_create(screen->bufmgr, 0xfffff, 2, 0, 512 * 1024 * 1024);
++   screen->readback_slab_cache_bufmgr = pb_cache_manager_create(screen->bufmgr, cache_usecs, 2, 0, 512 * 1024 * 1024);
+    if (!screen->readback_slab_cache_bufmgr)
+       return false;
+ 

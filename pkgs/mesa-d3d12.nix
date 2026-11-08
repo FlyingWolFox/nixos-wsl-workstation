@@ -31,6 +31,11 @@
     ../modules/patches/mesa-d3d12-memory-info-cache.patch
     # Textures placed in pooled heaps: committed ones cost host round trips.
     ../modules/patches/mesa-d3d12-placed-textures.patch
+    # Fence events armed lazily, longer buffer cache, rarer budget reads.
+    ../modules/patches/mesa-d3d12-host-round-trips.patch
+    # The fresh upload texture is discarded on map (d3d12 read it back and
+    # waited for the GPU to go idle on every BGRA upload).
+    ../modules/patches/mesa-st-texsubimage-discard.patch
   ] ++ lib.optional experiments ../modules/patches/mesa-d3d12-experiment-switches.patch;
 
   # Later -D options override nixpkgs' earlier ones (same set the dev tree

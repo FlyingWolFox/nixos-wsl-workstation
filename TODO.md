@@ -139,7 +139,21 @@
   -> 252 ms, main thread composite+screencast ~1640 -> ~1250 ms. Left: the
   start of each slide (the user sees it stutter; the first screencast
   frames pay texture uploads of windows sliding into view, blur buffers,
-  shadows: up to ~47 ms) and fence waits (~150-200 ms). Tool: ~/rdp-work/slide-measure.sh (perf sched record +
+  shadows: up to ~47 ms) and fence waits (~150-200 ms). Slide starts,
+  2026-11-08 (~/rdp-work/slidestart: analyze.py, startsplit.py; uprobes on
+  d3d12_fence_finish and, since stacks do not unwind through libd3d12core,
+  entry/return probes on Mesa functions to attribute each host call by
+  time): half of all host wait time fell in the first 200 ms of each slide.
+  Fixed in mesa-d3d12-host-round-trips.patch and
+  mesa-st-texsubimage-discard.patch: blit-based TexSubImage mapped its
+  fresh temporary texture without DISCARD, so d3d12 read it back and waited
+  for the GPU to go idle on every upload (~200 ms per six slide starts);
+  every submission armed a fence event (SetEventOnCompletion, ~650 host calls
+  per six slides); the buffer cache dropped staging buffers after ~1 s
+  (re-created at each slide start); the budget was read every 100 ms. KWin
+  main thread host waits per six slides: ~250 -> 6-11 ms. Still ~1 krdp gap
+  >25 ms per slide (largest 20-37 ms): not host waits any more; next look at
+  CPU work in the first frame (uploads, blur, shadows) and GPU time. Tool: ~/rdp-work/slide-measure.sh (perf sched record +
   timehist, KRDP_SHM_TRACE for krdp gaps).
   Cold start checked 2026-11-08 (~/rdp-work/coldstart: cold-test.sh,
   analyze.py): not PSO compiles. With an empty Mesa cache KWin compiles 12
