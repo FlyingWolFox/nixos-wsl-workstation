@@ -36,6 +36,9 @@
     # The fresh upload texture is discarded on map (d3d12 read it back and
     # waited for the GPU to go idle on every BGRA upload).
     ../modules/patches/mesa-st-texsubimage-discard.patch
+    # CPU copy of small static vertex/index buffers: u_vbuf's per-draw reads
+    # (WebRender's 2-byte vertex stride) no longer flush and wait.
+    ../modules/patches/mesa-d3d12-buffer-shadow.patch
   ] ++ lib.optional experiments ../modules/patches/mesa-d3d12-experiment-switches.patch;
 
   # Later -D options override nixpkgs' earlier ones (same set the dev tree

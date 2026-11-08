@@ -35,6 +35,22 @@
      fps, no device loss); then decide on `gpuApps` for the session. The test
      switches build as `nix build .#mesa-d3d12-experiments`
      (`GPU_RUN_MESA=<path> gpu-run ...`).
+     Firefox 156 through the packaged gpu-run, 2026-11-08
+     (~/rdp-work/firefox: ffgpu.sh, autoscroll.sh + scroll.html, attrib.py):
+     WebRender and WebGL on D3D12, no guard hits, no LiveKernelEvent; but
+     scrolling was worse than llvmpipe (touchpad: ~17 vs ~30 fps; a
+     self-scrolling page: 35 vs 59 fps). Cause: WebRender's quad vertices
+     have a 2-byte stride, d3d12 needs 4-byte vertex alignment, so u_vbuf
+     translated them per draw and read the static index and vertex buffers
+     back from GPU-only memory: two flush-and-waits per draw, 36 per frame,
+     ~21 ms. Fixed by mesa-d3d12-buffer-shadow.patch (CPU copy of small
+     static vertex/index buffers): 59.4 fps, 1 flush-and-wait per frame (the
+     swap); the user: correct, much smoother, close to llvmpipe. Left per
+     frame: the swap's full readback (~6 ms; Mesa presents through drisw +
+     wl_shm since KWin offers no dmabuf) and checkerboarding on very fast
+     flicks. Next: aquarium/Maps/YouTube and a soak on the new build, then
+     the `gpuApps` decision. Found on the way: Firefox has no shader cache
+     (WEBRENDER_SHADER_CACHE off, Mesa's disk cache covers PSOs).
   2. ~~KWin on the LLVM-free Mesa~~ done 2026-11-07: kwinStart probes and
      runs KWin on mesaGpu (mesaGpuEnv "block", shared with gpu-run); the
      llvmpipe fallback stays (system Mesa when the probe fails).
@@ -178,6 +194,27 @@
   boots in a row. `wslg-shm-keeper.service` waits for the unmount
   (`findmnt --poll=umount --first-only`) and starts the mount unit again
   (~5 s).
+- **Zero-copy GPU app frames (idea, 2026-11-08).** KWin offers no dmabuf
+  formats (d3d12's "dmabufs" are D3D12 shared-handle fds: no GBM/vgem import,
+  no format queries), so GPU apps present through drisw + wl_shm: per frame
+  Mesa reads the whole back buffer back at swap (Firefox: ~6 ms, waits for
+  the GPU), copies it into the wl_shm buffer, and KWin uploads it again (up
+  to ~9 MB when everything changed). Firefox and KWin both run on mesa-d3d12
+  in the same VM: Mesa's Wayland WSI could export the back buffer as a
+  shared-handle fd through linux-dmabuf (private modifier or a small private
+  protocol) and KWin's d3d12 import it (resource_from_handle), so KWin
+  composites straight from the app's buffer. Unknowns: whether dxgkrnl lets
+  a shared handle cross processes this way, format advertising to KWin
+  (EGL dma-buf import queries), synchronisation (fences across processes),
+  and what Xwayland/GLX clients do. Research project; the largest remaining
+  per-frame cost for GPU apps after mesa-d3d12-buffer-shadow.patch.
+- **Touchpad scrolling over RDP** (2026-11-08, seen in Firefox). Very slow
+  finger movement does not scroll at all (worse in llvmpipe Firefox); flicks
+  scroll with a long "trackball" glide that Firefox on Linux Mint does not
+  have. RDP has no touchpad protocol: msrdc sends wheel events (probably
+  with Windows' own inertia), krdp passes them to KWin as axis events, and
+  Firefox animates each as a smooth wheel scroll. Check where small deltas
+  are lost (msrdc's units vs krdp's conversion vs KWin/Firefox thresholds).
 - **krdp sometimes hangs on stop** (2026-10-05): after a RemoteApp session
   whose msrdc was killed, systemd killed krdp after its stop timeout and the
   unit stayed failed, so the next Plasma session had no krdp. Fixed by

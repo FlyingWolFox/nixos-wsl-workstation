@@ -1,0 +1,156 @@
+Mesa d3d12: CPU copy of small static vertex/index buffers for CPU reads.
+
+WebRender (Firefox) draws quads whose vertex data has a 2-byte stride. d3d12
+requires 4-byte aligned vertex input, so u_vbuf translates that attribute on
+the CPU on every draw: it reads the index buffer (min/max index) and the
+vertex buffer. Both are static GL buffers, which d3d12 keeps in GPU-only
+memory, so each read was a GPU copy into a staging buffer plus
+d3d12_flush_cmdlist_and_wait: two full GPU round trips per draw, 36 per
+frame, ~21 ms per frame under WSL. Firefox on the GPU scrolled at ~35 fps
+(17 with a real touchpad) while llvmpipe did 59.
+
+Small (<= D3D12_BUFFER_SHADOW_MAX, default 1 MiB, 0 disables) GPU-only
+buffers bound as vertex or index buffers now keep a CPU copy. The CPU write
+path (staging upload in transfer_unmap) updates it; the first GPU write
+(any write reference in a batch except that upload's own copy, or
+replace_buffer_storage) frees it for good. A read-only map of a buffer that
+still has its copy returns a pointer into it: no copy, no flush, no wait.
+Auto-scrolling page: 35.0 -> 59.4 fps, flush-and-waits 36 -> 1 per frame
+(the swap readback), fence waits 37 -> 2.
+
+diff --git a/src/gallium/drivers/d3d12/d3d12_batch.cpp b/src/gallium/drivers/d3d12/d3d12_batch.cpp
+index b8e10aa..dcd49af 100644
+--- a/src/gallium/drivers/d3d12/d3d12_batch.cpp
++++ b/src/gallium/drivers/d3d12/d3d12_batch.cpp
+@@ -403,6 +403,11 @@ d3d12_batch_reference_resource(struct d3d12_batch *batch,
+ {
+    uint8_t*state = d3d12_batch_acquire_reference(batch, res->bo);
+ 
++   /* A GPU write makes the CPU copy stale for good. */
++   if (write && res->shadow && !res->shadow_upload) {
++      free(res->shadow);
++      res->shadow = NULL;
++   }
+    uint8_t new_data = write ? batch_bo_reference_written : batch_bo_reference_read;
+    uint8_t old_data = (uint8_t)*state;
+    *state = (old_data | new_data);
+diff --git a/src/gallium/drivers/d3d12/d3d12_context_common.cpp b/src/gallium/drivers/d3d12/d3d12_context_common.cpp
+index beca58f..86efc57 100644
+--- a/src/gallium/drivers/d3d12/d3d12_context_common.cpp
++++ b/src/gallium/drivers/d3d12/d3d12_context_common.cpp
+@@ -248,6 +248,8 @@ d3d12_replace_buffer_storage(struct pipe_context *pctx,
+    struct d3d12_bo *old_bo = dst->bo;
+    d3d12_bo_reference(src->bo);
+    dst->bo = src->bo;
++   free(dst->shadow); /* new storage: contents not tracked */
++   dst->shadow = NULL;
+    p_atomic_inc(&dst->generation_id);
+ #ifdef HAVE_GALLIUM_D3D12_GRAPHICS
+    struct d3d12_context *ctx = d3d12_context(pctx);
+diff --git a/src/gallium/drivers/d3d12/d3d12_resource.cpp b/src/gallium/drivers/d3d12/d3d12_resource.cpp
+index 27b2c09..744d7ad 100644
+--- a/src/gallium/drivers/d3d12/d3d12_resource.cpp
++++ b/src/gallium/drivers/d3d12/d3d12_resource.cpp
+@@ -94,6 +94,7 @@ d3d12_resource_destroy(struct pipe_screen *pscreen,
+       util_range_destroy(&resource->valid_buffer_range);
+    if (resource->bo)
+       d3d12_bo_unreference(resource->bo);
++   free(resource->shadow);
+    if (resource->logicop_texture)
+       pipe_resource_reference(&resource->logicop_texture, NULL);
+    FREE(resource);
+@@ -191,6 +192,15 @@ init_buffer(struct d3d12_screen *screen,
+       return false;
+    res->bo = d3d12_bo_wrap_buffer(screen, buf);
+ 
++   /* D3D12_BUFFER_SHADOW_MAX: largest buffer given a CPU copy (default
++    * 1 MiB, 0 disables), see d3d12_resource::shadow. */
++   static const unsigned shadow_max =
++      (unsigned)debug_get_num_option("D3D12_BUFFER_SHADOW_MAX", 1 << 20);
++   if (!can_map_directly(&res->base.b) &&
++       (templ->bind & (PIPE_BIND_VERTEX_BUFFER | PIPE_BIND_INDEX_BUFFER)) &&
++       templ->width0 <= shadow_max)
++      res->shadow = (uint8_t *)calloc(1, templ->width0);
++
+    return true;
+ }
+ 
+@@ -1823,7 +1833,16 @@ d3d12_transfer_map(struct pipe_context *pctx,
+    range.Begin = 0;
+ 
+    void *ptr;
+-   if (can_map_directly(&res->base.b)) {
++   if (res->shadow && !res->shadow_upload &&
++       (usage & (PIPE_MAP_READ | PIPE_MAP_WRITE)) == PIPE_MAP_READ) {
++      /* The GPU never wrote it: the CPU copy is current, no need to wait. */
++      ptrans->stride = 0;
++      ptrans->layer_stride = 0;
++      trans->from_shadow = true;
++      pipe_resource_reference(&ptrans->resource, pres);
++      *transfer = ptrans;
++      return res->shadow + box->x;
++   } else if (can_map_directly(&res->base.b)) {
+       if (pres->target == PIPE_BUFFER) {
+          ptrans->stride = 0;
+          ptrans->layer_stride = 0;
+@@ -1998,7 +2017,9 @@ d3d12_transfer_unmap(struct pipe_context *pctx,
+    struct d3d12_transfer *trans = (struct d3d12_transfer *)ptrans;
+    D3D12_RANGE range = { 0, 0 };
+ 
+-   if (trans->data != nullptr) {
++   if (trans->from_shadow) {
++      /* nothing mapped */
++   } else if (trans->data != nullptr) {
+       if (trans->base.b.usage & PIPE_MAP_WRITE)
+          write_zs_surface(pctx, res, trans);
+       free(trans->data);
+@@ -2072,7 +2093,24 @@ d3d12_transfer_unmap(struct pipe_context *pctx,
+             if (res->base.b.target == PIPE_BUFFER) {
+                uint64_t dst_offset = trans->base.b.box.x;
+                uint64_t src_offset = dst_offset % BUFFER_MAP_ALIGNMENT;
++               if (res->shadow) {
++                  /* The same bytes into the CPU copy; the GPU copy below
++                   * must not count as a GPU write. */
++                  D3D12_RANGE read = { (SIZE_T)src_offset, (SIZE_T)(src_offset + ptrans->box.width) };
++                  void *src = d3d12_bo_map(staging_res->bo, &read);
++                  if (src)
++                     memcpy(res->shadow + dst_offset, src, ptrans->box.width); /* src is at range.Begin */
++                  else {
++                     free(res->shadow);
++                     res->shadow = NULL;
++                  }
++                  D3D12_RANGE none = { 0, 0 };
++                  if (src)
++                     d3d12_bo_unmap(staging_res->bo, &none);
++                  res->shadow_upload = true;
++               }
+                transfer_buf_to_buf(ctx, staging_res, res, src_offset, dst_offset, ptrans->box.width);
++               res->shadow_upload = false;
+             } else
+                transfer_buf_to_image(ctx, res, staging_res, trans, 0);
+          }
+diff --git a/src/gallium/drivers/d3d12/d3d12_resource.h b/src/gallium/drivers/d3d12/d3d12_resource.h
+index 2dc89a8..56ecb5b 100644
+--- a/src/gallium/drivers/d3d12/d3d12_resource.h
++++ b/src/gallium/drivers/d3d12/d3d12_resource.h
+@@ -55,6 +55,12 @@ struct d3d12_resource {
+    struct pipe_resource *dt_proxy;
+ 
+    struct util_range valid_buffer_range;
++   /* CPU copy of a small GPU-only vertex/index buffer the GPU never wrote:
++    * CPU reads (u_vbuf translating unaligned vertex data, two per draw) are
++    * served from it instead of a GPU copy plus a flush and wait. Kept up to
++    * date by the CPU write path, freed on the first GPU write. */
++   uint8_t *shadow;
++   bool shadow_upload; /* the GPU copy of a CPU write is in progress */
+    uint32_t bind_counts[MESA_SHADER_STAGES][D3D12_RESOURCE_BINDING_TYPES];
+    unsigned generation_id;
+ 
+@@ -76,6 +82,7 @@ struct d3d12_memory_object {
+ struct d3d12_transfer {
+    struct threaded_transfer base;
+    struct pipe_resource *staging_res;
++   bool from_shadow; /* read-only map of res->shadow */
+    void *data;
+    unsigned zs_cpu_copy_stride;
+    unsigned zs_cpu_copy_layer_stride;
