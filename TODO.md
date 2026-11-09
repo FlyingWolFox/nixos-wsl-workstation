@@ -220,13 +220,21 @@
   long press (Plasma's edit mode on the desktop, Dolphin selection mode),
   window drags, no offset. Classic Qt widget apps (Kate) select on drag:
   app behaviour. Left: pen (RDPEI pen events arrive, not forwarded).
-- **Touchpad scrolling over RDP** (2026-11-08, seen in Firefox). Very slow
-  finger movement does not scroll at all (worse in llvmpipe Firefox); flicks
-  scroll with a long "trackball" glide that Firefox on Linux Mint does not
-  have. RDP has no touchpad protocol: msrdc sends wheel events (probably
-  with Windows' own inertia), krdp passes them to KWin as axis events, and
-  Firefox animates each as a smooth wheel scroll. Check where small deltas
-  are lost (msrdc's units vs krdp's conversion vs KWin/Firefox thresholds).
+- **Touchpad scrolling over RDP** (2026-11-08/09, Firefox and Kate alike).
+  RDP has no touchpad protocol: msrdc sends wheel events in 1/120 notch
+  units (KRDP_WHEEL_TRACE=1 logs them). Slow movement = a stream of 2-3
+  unit events, which krdp rounded to whole degrees, i.e. 0: fixed by
+  krdp-wheel-precision.patch (slow scrolling works). Flicks: Windows'
+  inertia keeps sending an event every 20 ms after the lift, but the RDP
+  wheel field is 9 bits, so msrdc clamps each to +-255: a constant-speed
+  plateau while the real value is above the cap, then only the tail of
+  the deceleration; longer flicks glide longer, not faster, and repeated
+  flicks do not add up. The data is lost inside msrdc. Next: probe whether
+  a low-level mouse hook in plasma-keys.exe sees the touchpad's wheel
+  events with full deltas (then forward them over the keys side channel
+  and swallow msrdc's copy). Bigger alternative: raw touchpad contacts on
+  Windows plus a KWin patch for finger-source axis events, so Plasma/apps
+  do their own kinetic scrolling.
 - **krdp sometimes hangs on stop** (2026-10-05): after a RemoteApp session
   whose msrdc was killed, systemd killed krdp after its stop timeout and the
   unit stayed failed, so the next Plasma session had no krdp. Fixed by

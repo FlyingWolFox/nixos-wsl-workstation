@@ -299,6 +299,8 @@ in
               ./patches/krdp-release-held-keys.patch
               # Local: touch from RDP clients (MS-RDPEI) as KWin touch.
               ./patches/krdp-touch-input.patch
+              # Local: wheel deltas unrounded (slow touchpad scrolling did nothing).
+              ./patches/krdp-wheel-precision.patch
             ];
           });
         }

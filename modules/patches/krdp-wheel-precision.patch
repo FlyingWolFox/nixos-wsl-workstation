@@ -1,0 +1,55 @@
+krdp: wheel deltas unrounded (slow touchpad scrolling did nothing).
+
+msrdc sends a Windows precision touchpad as wheel events in 1/120 notch
+units; moved slowly, each event carries only a few units. krdp converted
+them to degrees and rounded to whole degrees (QWheelEvent::pixelDelta), so
+every event under 0.5 degree became 0 and nothing scrolled; larger ones
+were quantised. The session now sends angleDelta / 8 unrounded.
+KRDP_WHEEL_TRACE=1 logs each raw wheel value with a timestamp.
+
+diff --git a/src/InputHandler.cpp b/src/InputHandler.cpp
+index 986feb4..9250700 100644
+--- a/src/InputHandler.cpp
++++ b/src/InputHandler.cpp
+@@ -4,6 +4,7 @@
+ 
+ #include "InputHandler.h"
+ 
++#include <chrono>
+ #include <QKeyEvent>
+ 
+ #include <xkbcommon/xkbcommon.h>
+@@ -150,6 +151,11 @@ bool InputHandler::mouseEvent(uint16_t x, uint16_t y, uint16_t flags)
+             axis = (~axis & WheelRotationMask) + 1;
+         }
+         axis *= flags & PTR_FLAGS_WHEEL_NEGATIVE ? 1 : -1;
++        static const bool wheelTrace = qEnvironmentVariableIsSet("KRDP_WHEEL_TRACE");
++        if (wheelTrace) {
++            qCDebug(KRDP) << "WHEEL" << QString::number(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count(), 'f', 1)
++                          << (flags & PTR_FLAGS_WHEEL ? "v" : "h") << axis;
++        }
+         // The RDP protocol uses 120 units per standard wheel notch
+         // (15 degrees of rotation). Dividing by 8 converts to degrees,
+         // which we store in pixelDelta as a continuous scroll value.
+diff --git a/src/PlasmaScreencastV1Session.cpp b/src/PlasmaScreencastV1Session.cpp
+index 7bf3eda..4924c39 100644
+--- a/src/PlasmaScreencastV1Session.cpp
++++ b/src/PlasmaScreencastV1Session.cpp
+@@ -323,11 +323,12 @@ void PlasmaScreencastV1Session::sendEvent(const std::shared_ptr<QEvent> &event)
+     }
+     case QEvent::Wheel: {
+         auto we = std::static_pointer_cast<QWheelEvent>(event);
+-        auto delta = we->pixelDelta();
+-        // pixelDelta contains the scroll value already converted to
+-        // degrees by InputHandler, preserving sub-notch precision
+-        // from clients that send high-resolution wheel values
+-        // (e.g. Microsoft Remote Desktop).
++        // angleDelta holds the client's raw value (120 per notch); 8 per
++        // degree, unrounded. pixelDelta is the same rounded to whole degrees,
++        // which dropped every event under 0.5 degree: a touchpad moved
++        // slowly through msrdc sends a stream of such small values and did
++        // not scroll at all.
++        const QPointF delta = QPointF(we->angleDelta()) / 8.0;
+         if (delta.y() != 0) {
+             d->remoteInterface->axis(WL_POINTER_AXIS_VERTICAL_SCROLL, wl_fixed_from_double(delta.y()));
+         }
