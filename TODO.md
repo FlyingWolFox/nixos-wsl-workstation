@@ -48,8 +48,13 @@
      swap); the user: correct, much smoother, close to llvmpipe. Left per
      frame: the swap's full readback (~6 ms; Mesa presents through drisw +
      wl_shm since KWin offers no dmabuf) and checkerboarding on very fast
-     flicks. Next: aquarium/Maps/YouTube and a soak on the new build, then
-     the `gpuApps` decision. Found on the way: Firefox has no shader cache
+     flicks. Checked on the new build: aquarium 30k fish 12-20 fps (2-3 on
+     llvmpipe), hubtown and Maps clean (Maps 2D only), YouTube works (it
+     stalled without an audio server: fixed with WSLg's PulseAudio), 15 min
+     soak without device loss, guard hits or LiveKernelEvent. Decision with
+     the user: Firefox as a per-app GPU app (`firefoxGpu`), `gpuApps` stays
+     off (stencil-based rendering is wrong, per-frame readback, unknown apps
+     risk a TDR and a Windows freeze). Found on the way: Firefox has no shader cache
      (WEBRENDER_SHADER_CACHE off, Mesa's disk cache covers PSOs).
   2. ~~KWin on the LLVM-free Mesa~~ done 2026-11-07: kwinStart probes and
      runs KWin on mesaGpu (mesaGpuEnv "block", shared with gpu-run); the

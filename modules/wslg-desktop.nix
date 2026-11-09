@@ -35,6 +35,11 @@ in
     serviceConfig = {
       Type = "oneshot";
       RemainAfterExit = true;
+      # Not during a Plasma session: nixos-rebuild switch starts this
+      # (enabled, stopped by plasma-rdp) again, and new user-manager and
+      # D-Bus launches went to WSLg's Weston (2026-11-08). plasma-rdp stops
+      # graphical-session.target before it starts this unit again.
+      ExecCondition = "${pkgs.runtimeShell} -c '! ${pkgs.systemd}/bin/systemctl --user is-active --quiet graphical-session.target'";
       ExecStart = "${pkgs.systemd}/bin/systemctl --user set-environment DISPLAY=:0 WAYLAND_DISPLAY=wayland-0";
       ExecStop = "${pkgs.systemd}/bin/systemctl --user unset-environment DISPLAY WAYLAND_DISPLAY";
     };

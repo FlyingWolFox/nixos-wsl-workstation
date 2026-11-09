@@ -127,6 +127,43 @@ let
     export GBM_BACKENDS_PATH=${mesaGpu}/lib/gbm
     export LD_LIBRARY_PATH=${mesaGpu}/lib:/run/opengl-driver/lib:${pkgs.libglvnd}/lib''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
   '';
+  # Firefox as a per-app GPU app (2026-11-08; gpuApps stays off): its
+  # launcher puts it on mesaGpu in block mode when the Windows GPU is there
+  # (/dev/dxg), plain llvmpipe otherwise. Firefox blocklists this driver and
+  # would fall back to software WebRender, so the autoconfig forces
+  # WebRender, compositing and WebGL on, only when MOZ_GPU_RUN is set
+  # (defaults: about:config still wins). Checked with
+  # mesa-d3d12-buffer-shadow.patch: scrolling ~60 fps like llvmpipe, WebGL
+  # 4-6x llvmpipe, 15 min soak without device loss; stencil-based rendering
+  # (Google Maps 3D) comes out wrong. ~/rdp-work/firefox has the tools.
+  firefoxGpu =
+    let
+      ff = pkgs.wrapFirefox pkgs.firefox-unwrapped {
+        extraPrefs = ''
+          if (getenv("MOZ_GPU_RUN")) {
+            defaultPref("gfx.webrender.all", true);
+            defaultPref("layers.acceleration.force-enabled", true);
+            defaultPref("webgl.force-enabled", true);
+          }
+        '';
+      };
+    in
+    pkgs.symlinkJoin {
+      name = "firefox-gpu-${ff.version}";
+      paths = [ ff ];
+      postBuild = ''
+        rm $out/bin/firefox
+        cat > $out/bin/firefox <<'EOF'
+        #!${pkgs.runtimeShell}
+        if [ -e /dev/dxg ]; then
+          export MOZ_GPU_RUN=1
+          ${mesaGpuEnv "block"}
+        fi
+        exec ${ff}/bin/firefox "$@"
+        EOF
+        chmod +x $out/bin/firefox
+      '';
+    };
   # KWin with the texture-backed virtual output layer (see the header). A
   # separate package rather than an overlay on kdePackages.kwin, so nothing
   # else in Plasma is rebuilt; only kwin_wayland runs from it.
@@ -762,5 +799,6 @@ in
       fi
       exec "$@"
     '')
+    firefoxGpu
   ];
 }
