@@ -301,6 +301,9 @@ in
               ./patches/krdp-touch-input.patch
               # Local: wheel deltas unrounded (slow touchpad scrolling did nothing).
               ./patches/krdp-wheel-precision.patch
+              # Local: unclamped wheel events from plasma-keys.exe (msrdc clamps
+              # each to +-255 and cut the top off touchpad flicks).
+              ./patches/krdp-side-channel-wheel.patch
             ];
           });
         }

@@ -46,6 +46,7 @@ enum { NOT_TAKEN, TAKEN_FORWARDED, TAKEN_LOCAL };
 static BYTE g_taken[256];
 static UINT16 g_takenScan[256], g_takenFlags[256]; // of TAKEN_FORWARDED keys
 static HHOOK g_hook;
+static HHOOK g_mouseHook;
 // Our own record of which keys are held: keys we take never reach Windows'
 // key state, so GetAsyncKeyState() would miss e.g. Shift pressed after Meta.
 static BOOL g_down[256];
@@ -216,6 +217,28 @@ static LRESULT CALLBACK hook(int code, WPARAM wParam, LPARAM lParam)
     return 1;
 }
 
+/* Wheel events over the Plasma window go to krdp over the side channel
+ * with their full delta, and msrdc never sees them: RDP's wheel field is 9
+ * bits, so msrdc clamped every event to +-255 and cut the top off touchpad
+ * flicks (Windows' inertia sends up to ~2500 per event; 2026-11-09).
+ * Records 0xFFFF (vertical) / 0xFFFE (horizontal), delta as int16. The
+ * window under the cursor counts, as Windows scrolls that one; without a
+ * connection to krdp msrdc keeps them. */
+static LRESULT CALLBACK mouseHook(int code, WPARAM wParam, LPARAM lParam)
+{
+    if (code == HC_ACTION && (wParam == WM_MOUSEWHEEL || wParam == WM_MOUSEHWHEEL) && g_socket != INVALID_SOCKET) {
+        const MSLLHOOKSTRUCT *m = (const MSLLHOOKSTRUCT *)lParam;
+        if (!(m->flags & LLMHF_INJECTED) && isPlasmaWindow(GetAncestor(WindowFromPoint(m->pt), GA_ROOT))) {
+            const short delta = (short)HIWORD(m->mouseData);
+            if (g_logKeys)
+                logmsg("wheel %s %d", wParam == WM_MOUSEWHEEL ? "v" : "h", delta);
+            enqueue(wParam == WM_MOUSEWHEEL ? 0xFFFF : 0xFFFE, (UINT16)delta);
+            return 1;
+        }
+    }
+    return CallNextHookEx(g_mouseHook, code, wParam, lParam);
+}
+
 static BOOL connectKrdp(void)
 {
     SOCKET s = socket(AF_HYPERV, SOCK_STREAM, HV_PROTOCOL_RAW);
@@ -327,7 +350,8 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show)
         logmsg("SetWindowsHookEx failed: %lu", GetLastError());
         return 1;
     }
-    logmsg("started");
+    g_mouseHook = SetWindowsHookExW(WH_MOUSE_LL, mouseHook, GetModuleHandleW(NULL), 0);
+    logmsg("started%s", g_mouseHook ? "" : " (no wheel hook)");
 
     // Message loop (the hook needs it); a timer watches the window, the quit
     // event hands over to a newer helper. Waits up to 10 minutes for the
@@ -366,6 +390,8 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show)
         }
     }
     UnhookWindowsHookEx(g_hook);
+    if (g_mouseHook)
+        UnhookWindowsHookEx(g_mouseHook);
     // Keys we took and still hold would stay pressed in Plasma: release
     // them (krdp also does on disconnect) and give the sender a moment.
     for (int vk = 0; vk < 256; vk++) {

@@ -1,0 +1,146 @@
+krdp: unclamped wheel events from the keys helper.
+
+RDP's wheel field is 9 bits, so msrdc clamps every wheel event to +-255.
+Windows' touchpad inertia sends up to ~2500 per event during a flick
+(seen with a low-level mouse hook, 2026-11-09), so flicks glided at a
+constant capped speed, then braked: the top of the curve was cut off.
+plasma-keys.exe now sends wheel events over the Plasma window through the
+keys side channel (records 0xFFFF vertical / 0xFFFE horizontal, delta as
+int16) and swallows them before msrdc sees them; krdp emits them exactly
+like RDP wheel events (InputHandler::emitWheel, shared).
+
+diff --git a/src/InputHandler.cpp b/src/InputHandler.cpp
+index 9250700..eb7377c 100644
+--- a/src/InputHandler.cpp
++++ b/src/InputHandler.cpp
+@@ -156,32 +156,7 @@ bool InputHandler::mouseEvent(uint16_t x, uint16_t y, uint16_t flags)
+             qCDebug(KRDP) << "WHEEL" << QString::number(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count(), 'f', 1)
+                           << (flags & PTR_FLAGS_WHEEL ? "v" : "h") << axis;
+         }
+-        // The RDP protocol uses 120 units per standard wheel notch
+-        // (15 degrees of rotation). Dividing by 8 converts to degrees,
+-        // which we store in pixelDelta as a continuous scroll value.
+-        auto degrees = axis / 8.0;
+-        if (flags & PTR_FLAGS_WHEEL) {
+-            auto event = std::make_shared<QWheelEvent>(position,
+-                                                       QPointF{},
+-                                                       QPoint{0, qRound(degrees)},
+-                                                       QPoint{0, axis},
+-                                                       Qt::NoButton,
+-                                                       Qt::KeyboardModifiers{},
+-                                                       Qt::NoScrollPhase,
+-                                                       false);
+-            Q_EMIT inputEvent(event);
+-        }
+-        if (flags & PTR_FLAGS_HWHEEL) {
+-            auto event = std::make_shared<QWheelEvent>(position,
+-                                                       QPointF{},
+-                                                       QPoint{qRound(-degrees), 0},
+-                                                       QPoint{-axis, 0},
+-                                                       Qt::NoButton,
+-                                                       Qt::KeyboardModifiers{},
+-                                                       Qt::NoScrollPhase,
+-                                                       false);
+-            Q_EMIT inputEvent(event);
+-        }
++        emitWheel(position, axis, flags & PTR_FLAGS_WHEEL, flags & PTR_FLAGS_HWHEEL);
+         return true;
+     }
+ 
+@@ -198,6 +173,49 @@ bool InputHandler::mouseEvent(uint16_t x, uint16_t y, uint16_t flags)
+     return true;
+ }
+ 
++void InputHandler::emitWheel(QPointF position, int axis, bool vertical, bool horizontal)
++{
++    // The RDP protocol uses 120 units per standard wheel notch
++    // (15 degrees of rotation). Dividing by 8 converts to degrees,
++    // which we store in pixelDelta as a continuous scroll value.
++    auto degrees = axis / 8.0;
++    if (vertical) {
++        auto event = std::make_shared<QWheelEvent>(position,
++                                                   QPointF{},
++                                                   QPoint{0, qRound(degrees)},
++                                                   QPoint{0, axis},
++                                                   Qt::NoButton,
++                                                   Qt::KeyboardModifiers{},
++                                                   Qt::NoScrollPhase,
++                                                   false);
++        Q_EMIT inputEvent(event);
++    }
++    if (horizontal) {
++        auto event = std::make_shared<QWheelEvent>(position,
++                                                   QPointF{},
++                                                   QPoint{qRound(-degrees), 0},
++                                                   QPoint{-axis, 0},
++                                                   Qt::NoButton,
++                                                   Qt::KeyboardModifiers{},
++                                                   Qt::NoScrollPhase,
++                                                   false);
++        Q_EMIT inputEvent(event);
++    }
++}
++
++bool InputHandler::sideChannelWheelEvent(int16_t rotation, bool horizontal)
++{
++    // Same sign convention as an RDP wheel rotation (see mouseEvent).
++    const int axis = -int(rotation);
++    static const bool wheelTrace = qEnvironmentVariableIsSet("KRDP_WHEEL_TRACE");
++    if (wheelTrace) {
++        qCDebug(KRDP) << "WHEEL side" << QString::number(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count(), 'f', 1)
++                      << (horizontal ? "h" : "v") << axis;
++    }
++    emitWheel(d->lastMousePosition, axis, !horizontal, horizontal);
++    return true;
++}
++
+ bool InputHandler::extendedMouseEvent(uint16_t x, uint16_t y, uint16_t flags)
+ {
+     if (flags & PTR_FLAGS_MOVE) {
+diff --git a/src/InputHandler.h b/src/InputHandler.h
+index 7e75329..6c97218 100644
+--- a/src/InputHandler.h
++++ b/src/InputHandler.h
+@@ -80,6 +80,7 @@ private:
+     bool extendedMouseEvent(uint16_t x, uint16_t y, uint16_t flags);
+     bool keyboardEvent(uint16_t code, uint16_t flags);
+     bool unicodeKeyboardEvent(uint16_t code, uint16_t flags);
++    void emitWheel(QPointF position, int axis, bool vertical, bool horizontal);
+ 
+ public:
+     /**
+@@ -91,6 +92,14 @@ public:
+         return keyboardEvent(code, flags);
+     }
+ 
++    /**
++     * A wheel event from the same helper: the rotation as Windows reports it
++     * (120 per notch, positive forward/right), not clamped to RDP's 9-bit
++     * field. msrdc clamps each wheel event to +-255, which cut the top off
++     * touchpad flicks (Windows' inertia sends up to ~2500 per event).
++     */
++    bool sideChannelWheelEvent(int16_t rotation, bool horizontal);
++
+ private:
+     class Private;
+     const std::unique_ptr<Private> d;
+diff --git a/src/Server.cpp b/src/Server.cpp
+index 6fbcc34..9d997c9 100644
+--- a/src/Server.cpp
++++ b/src/Server.cpp
+@@ -221,7 +221,14 @@ void Server::acceptKeysClient()
+             const uint16_t code = b[0] | (b[1] << 8);
+             const uint16_t flags = b[2] | (b[3] << 8);
+             c->buffer.remove(0, 4);
+-            if (target) {
++            if (!target) {
++                continue;
++            }
++            // 0xFFFF / 0xFFFE: a vertical / horizontal wheel event, its
++            // unclamped rotation in the second half (int16, Windows' sign).
++            if (code == 0xFFFF || code == 0xFFFE) {
++                target->inputHandler()->sideChannelWheelEvent(int16_t(flags), code == 0xFFFE);
++            } else {
+                 target->inputHandler()->sideChannelKeyboardEvent(code, flags);
+             }
+         }

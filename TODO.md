@@ -229,12 +229,16 @@
   wheel field is 9 bits, so msrdc clamps each to +-255: a constant-speed
   plateau while the real value is above the cap, then only the tail of
   the deceleration; longer flicks glide longer, not faster, and repeated
-  flicks do not add up. The data is lost inside msrdc. Next: probe whether
-  a low-level mouse hook in plasma-keys.exe sees the touchpad's wheel
-  events with full deltas (then forward them over the keys side channel
-  and swallow msrdc's copy). Bigger alternative: raw touchpad contacts on
-  Windows plus a KWin patch for finger-source axis events, so Plasma/apps
-  do their own kinetic scrolling.
+  flicks do not add up. The data is lost inside msrdc. 2026-11-09: a
+  low-level mouse hook sees the full deltas (up to ~2500 per event, every
+  16 ms; slow scrolling 2-6); plasma-keys.exe now sends wheel events over
+  the Plasma window through the keys side channel (records 0xFFFF/0xFFFE,
+  int16 delta) and swallows msrdc's copy (krdp-side-channel-wheel.patch).
+  The user: "slightly better, not right yet", to compare with touchpad
+  scrolling in native Windows apps. Trace of that test:
+  ~/rdp-work/tmp-2026-11-09/wheel-side-test.txt. Bigger alternative: raw
+  touchpad contacts on Windows plus a KWin patch for finger-source axis
+  events, so Plasma/apps do their own kinetic scrolling.
 - **krdp sometimes hangs on stop** (2026-10-05): after a RemoteApp session
   whose msrdc was killed, systemd killed krdp after its stop timeout and the
   unit stayed failed, so the next Plasma session had no krdp. Fixed by
