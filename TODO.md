@@ -213,6 +213,13 @@
   (EGL dma-buf import queries), synchronisation (fences across processes),
   and what Xwayland/GLX clients do. Research project; the largest remaining
   per-frame cost for GPU apps after mesa-d3d12-buffer-shadow.patch.
+- ~~**Touchscreen as touch**~~ done 2026-11-09 (krdp-touch-input.patch):
+  msrdc in RemoteApp mode answers the RDPEI input channel (protocol 3.0, 10
+  contacts) and sends real contacts; krdp turns them into KWin fake-input
+  touch. Checked: taps, one-finger scroll and flick and pinch in Firefox,
+  long press (Plasma's edit mode on the desktop, Dolphin selection mode),
+  window drags, no offset. Classic Qt widget apps (Kate) select on drag:
+  app behaviour. Left: pen (RDPEI pen events arrive, not forwarded).
 - **Touchpad scrolling over RDP** (2026-11-08, seen in Firefox). Very slow
   finger movement does not scroll at all (worse in llvmpipe Firefox); flicks
   scroll with a long "trackball" glide that Firefox on Linux Mint does not

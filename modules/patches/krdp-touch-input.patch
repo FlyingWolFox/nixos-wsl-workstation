@@ -1,0 +1,494 @@
+krdp: touch input from RDP clients (MS-RDPEI) to KWin.
+
+Windows RDP clients send real touch contacts only when the server offers
+the input channel ("Microsoft::Windows::RDS::Input"); without it a
+touchscreen arrives as emulated mouse input, so dragging selected text
+instead of scrolling. msrdc in RemoteApp mode answers with protocol 3.0
+and up to 10 contacts (probe, 2026-11-09).
+
+TouchInput opens the channel once the dynamic channels are ready, sends
+the server's ready message and turns each touch frame into a QTouchEvent
+on the connection's InputHandler (the path mouse and keys take). The
+Plasma session passes the contacts to KWin as fake-input touch (down,
+motion, up, one frame per RDP frame; cancel for canceled contacts), mapped
+like the pointer (toLogical, shared with mouse motion). Open contacts are
+canceled wherever held keys are released (close, resync, focus loss,
+keys-helper disconnect). Pen events are not forwarded.
+KRDP_TOUCH_TRACE=1 logs every contact.
+
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index e9ccb58..c2ada17 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -32,6 +32,7 @@ target_sources(KRdp PRIVATE
+     VideoStream.cpp
+     VideoStream.h
+     SharedWindow.cpp
++    TouchInput.cpp
+     SharedWindow.h
+     Cursor.cpp
+     Cursor.h
+diff --git a/src/InputHandler.cpp b/src/InputHandler.cpp
+index 3417db9..986feb4 100644
+--- a/src/InputHandler.cpp
++++ b/src/InputHandler.cpp
+@@ -76,6 +76,7 @@ public:
+     RdpConnection *session;
+     rdpInput *input;
+     QPointF lastMousePosition;
++    std::unique_ptr<QPointingDevice> touchDevice;
+ };
+ 
+ InputHandler::InputHandler(KRdp::RdpConnection *session)
+@@ -83,6 +84,18 @@ InputHandler::InputHandler(KRdp::RdpConnection *session)
+     , d(std::make_unique<Private>())
+ {
+     d->session = session;
++    d->touchDevice = std::make_unique<QPointingDevice>(QStringLiteral("krdp touch"),
++                                                       0,
++                                                       QInputDevice::DeviceType::TouchScreen,
++                                                       QPointingDevice::PointerType::Finger,
++                                                       QInputDevice::Capability::Position,
++                                                       10,
++                                                       0);
++}
++
++const QPointingDevice *InputHandler::touchDevice() const
++{
++    return d->touchDevice.get();
+ }
+ 
+ InputHandler::~InputHandler() noexcept
+diff --git a/src/InputHandler.h b/src/InputHandler.h
+index 3d722de..7e75329 100644
+--- a/src/InputHandler.h
++++ b/src/InputHandler.h
+@@ -8,6 +8,7 @@
+ 
+ #include <QInputEvent>
+ #include <QObject>
++#include <QPointingDevice>
+ 
+ #include <freerdp/freerdp.h>
+ 
+@@ -43,6 +44,9 @@ public:
+      */
+     // Note: Intentional pass-by-value to ensure lifetime of the shared_ptr is extended.
+     Q_SIGNAL void inputEvent(std::shared_ptr<QInputEvent> event);
++
++    /// The device of the QTouchEvents this connection emits (TouchInput).
++    const QPointingDevice *touchDevice() const;
+     /**
+      * Keys held by this connection are no longer known to be held (the
+      * client resynchronised its keyboard, its window lost focus, the keys
+diff --git a/src/PlasmaScreencastV1Session.cpp b/src/PlasmaScreencastV1Session.cpp
+index 05d29d6..7bf3eda 100644
+--- a/src/PlasmaScreencastV1Session.cpp
++++ b/src/PlasmaScreencastV1Session.cpp
+@@ -8,6 +8,7 @@
+ #include <QGuiApplication>
+ #include <QMimeData>
+ #include <QMouseEvent>
++#include <QTouchEvent>
+ #include <QQueue>
+ #include <QScreen>
+ #include <QSet>
+@@ -169,6 +170,8 @@ public:
+     // tracks them per device and drops releases from any other device, so a
+     // key whose release never came stays held for the whole session.
+     QSet<quint32> pressedKeys;
++    // Touch points down through remoteInterface (RDP contact ids).
++    QSet<quint32> activeTouches;
+     void key(quint32 code, uint32_t state)
+     {
+         if (state) {
+@@ -224,8 +227,34 @@ PlasmaScreencastV1Session::~PlasmaScreencastV1Session()
+     }
+ }
+ 
++QPointF PlasmaScreencastV1Session::toLogical(const QPointF &position) const
++{
++    // Absolute positions are in KWin's global logical space. Map onto the
++    // virtual monitor's live geometry (position and logical size), so a
++    // scale set in Plasma, also later, is followed; the size recorded at
++    // stream creation is only the fallback.
++    QRectF target{QPointF(), QSizeF(logicalSize())};
++    if (auto vm = virtualMonitor()) {
++        const QString outputName = QStringLiteral("Virtual-") + vm->name;
++        const auto screens = qGuiApp->screens();
++        for (QScreen *screen : screens) {
++            if (screen->name() == outputName) {
++                target = screen->geometry();
++                break;
++            }
++        }
++    }
++    return QPointF{target.x() + position.x() / size().width() * target.width(), target.y() + position.y() / size().height() * target.height()};
++}
++
+ void PlasmaScreencastV1Session::releaseKeys()
+ {
++    // Touches too: whatever lifts the keys (close, resync, focus loss)
++    // also ends contacts whose up would never come.
++    if (!d->activeTouches.isEmpty()) {
++        d->activeTouches.clear();
++        d->remoteInterface->touch_cancel();
++    }
+     if (d->pressedKeys.isEmpty()) {
+         return;
+     }
+@@ -288,24 +317,7 @@ void PlasmaScreencastV1Session::sendEvent(const std::shared_ptr<QEvent> &event)
+     }
+     case QEvent::MouseMove: {
+         auto me = std::static_pointer_cast<QMouseEvent>(event);
+-        auto position = me->position();
+-        // Absolute motion is in KWin's global logical space. Map onto the
+-        // virtual monitor's live geometry (position and logical size), so a
+-        // scale set in Plasma, also later, is followed; the size recorded at
+-        // stream creation is only the fallback.
+-        QRectF target{QPointF(), QSizeF(logicalSize())};
+-        if (auto vm = virtualMonitor()) {
+-            const QString outputName = QStringLiteral("Virtual-") + vm->name;
+-            const auto screens = qGuiApp->screens();
+-            for (QScreen *screen : screens) {
+-                if (screen->name() == outputName) {
+-                    target = screen->geometry();
+-                    break;
+-                }
+-            }
+-        }
+-        auto logicalPosition = QPointF{target.x() + position.x() / size().width() * target.width(),
+-                                       target.y() + position.y() / size().height() * target.height()};
++        const QPointF logicalPosition = toLogical(me->position());
+         d->remoteInterface->pointer_motion_absolute(wl_fixed_from_double(logicalPosition.x()), wl_fixed_from_double(logicalPosition.y()));
+         break;
+     }
+@@ -324,6 +336,52 @@ void PlasmaScreencastV1Session::sendEvent(const std::shared_ptr<QEvent> &event)
+         }
+         break;
+     }
++    case QEvent::TouchCancel:
++        if (!d->activeTouches.isEmpty()) {
++            d->activeTouches.clear();
++            d->remoteInterface->touch_cancel();
++        }
++        break;
++    case QEvent::TouchBegin:
++    case QEvent::TouchUpdate:
++    case QEvent::TouchEnd: {
++        // One RDP touch frame: its contacts, then one frame event.
++        auto te = std::static_pointer_cast<QTouchEvent>(event);
++        bool sent = false;
++        for (const QEventPoint &point : te->points()) {
++            const quint32 id = quint32(point.id());
++            const QPointF p = toLogical(point.globalPosition());
++            switch (point.state()) {
++            case QEventPoint::Pressed:
++                if (d->activeTouches.contains(id)) {
++                    d->remoteInterface->touch_motion(id, wl_fixed_from_double(p.x()), wl_fixed_from_double(p.y()));
++                } else {
++                    d->activeTouches.insert(id);
++                    d->remoteInterface->touch_down(id, wl_fixed_from_double(p.x()), wl_fixed_from_double(p.y()));
++                }
++                sent = true;
++                break;
++            case QEventPoint::Updated:
++                if (d->activeTouches.contains(id)) {
++                    d->remoteInterface->touch_motion(id, wl_fixed_from_double(p.x()), wl_fixed_from_double(p.y()));
++                    sent = true;
++                }
++                break;
++            case QEventPoint::Released:
++                if (d->activeTouches.remove(id)) {
++                    d->remoteInterface->touch_up(id);
++                    sent = true;
++                }
++                break;
++            default:
++                break;
++            }
++        }
++        if (sent) {
++            d->remoteInterface->touch_frame();
++        }
++        break;
++    }
+     case QEvent::KeyPress:
+     case QEvent::KeyRelease: {
+         auto ke = std::static_pointer_cast<QKeyEvent>(event);
+diff --git a/src/PlasmaScreencastV1Session.h b/src/PlasmaScreencastV1Session.h
+index 6cb6dd8..42ebd55 100644
+--- a/src/PlasmaScreencastV1Session.h
++++ b/src/PlasmaScreencastV1Session.h
+@@ -37,6 +37,9 @@ public:
+ 
+     void sendEvent(const std::shared_ptr<QEvent> &event) override;
+     void releaseKeys() override;
++
++private:
++    QPointF toLogical(const QPointF &position) const;
+     void setClipboardData(std::unique_ptr<QMimeData> data) override;
+ 
+ private:
+diff --git a/src/RdpConnection.cpp b/src/RdpConnection.cpp
+index cf9f007..efd0dbb 100644
+--- a/src/RdpConnection.cpp
++++ b/src/RdpConnection.cpp
+@@ -38,6 +38,7 @@
+ #include "PeerContext_p.h"
+ #include "Server.h"
+ #include "SharedWindow.h"
++#include "TouchInput.h"
+ #include "VideoStream.h"
+ 
+ #include <KUser>
+@@ -262,6 +263,7 @@ public:
+     std::unique_ptr<InputHandler> inputHandler;
+     std::unique_ptr<VideoStream> videoStream;
+     std::unique_ptr<SharedWindow> sharedWindow;
++    std::unique_ptr<TouchInput> touchInput;
+     bool sharedWindowStarted = false;
+     std::unique_ptr<Cursor> cursor;
+     std::unique_ptr<NetworkDetection> networkDetection;
+@@ -580,6 +582,10 @@ void RdpConnection::run(std::stop_token stopToken)
+             auto state = WTSVirtualChannelManagerGetDrdynvcState(context->virtualChannelManager);
+             // Dynamic channels can only be set up properly once the dynamic channel channel is properly setup.
+             if (state == DRDYNVC_STATE_READY) {
++                if (!d->touchInput) {
++                    d->touchInput = std::make_unique<TouchInput>(this);
++                    d->touchInput->start(context->virtualChannelManager);
++                }
+                 if (isRemoteApp() && !d->sharedWindowStarted) {
+                     d->sharedWindowStarted = true;
+                     if (!d->sharedWindow->initialize()) {
+@@ -712,6 +718,7 @@ bool RdpConnection::onPostConnect()
+ 
+ bool RdpConnection::onClose()
+ {
++    d->touchInput.reset();
+     d->clipboard->close();
+     d->videoStream->close();
+     if (d->sharedWindow) {
+diff --git a/src/TouchInput.cpp b/src/TouchInput.cpp
+new file mode 100644
+index 0000000..b87eca5
+--- /dev/null
++++ b/src/TouchInput.cpp
+@@ -0,0 +1,169 @@
++// SPDX-FileCopyrightText: 2026 krdp WSL patches
++//
++// SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
++
++#include "TouchInput.h"
++
++#include <atomic>
++#include <thread>
++
++#include <QList>
++#include <QTouchEvent>
++
++#include <freerdp/server/rdpei.h>
++
++#include "InputHandler.h"
++#include "RdpConnection.h"
++
++#include "krdp_logging.h"
++
++namespace KRdp
++{
++
++namespace
++{
++// RDPINPUT_CONTACT_FLAG_* (MS-RDPEI 2.2.3.3.1.1)
++constexpr uint32_t ContactDown = 0x01;
++constexpr uint32_t ContactUpdate = 0x02;
++constexpr uint32_t ContactUp = 0x04;
++constexpr uint32_t ContactInContact = 0x10;
++constexpr uint32_t ContactCanceled = 0x20;
++
++bool touchTrace()
++{
++    static const bool on = qEnvironmentVariableIsSet("KRDP_TOUCH_TRACE");
++    return on;
++}
++}
++
++class KRDP_NO_EXPORT TouchInput::Private
++{
++public:
++    RdpConnection *connection = nullptr;
++    RdpeiServerContext *context = nullptr;
++    std::thread thread;
++    std::atomic_bool stopping = false;
++};
++
++static UINT onClientReady(RdpeiServerContext *context)
++{
++    qCDebug(KRDP) << "Touch: client ready, protocol" << Qt::hex << context->clientVersion << Qt::dec << "max touch points" << context->maxTouchPoints;
++    return CHANNEL_RC_OK;
++}
++
++static UINT onTouchEvent(RdpeiServerContext *context, const RDPINPUT_TOUCH_EVENT *event)
++{
++    auto d = static_cast<TouchInput::Private *>(context->user_data);
++    InputHandler *input = d->connection->inputHandler();
++    for (int f = 0; f < event->frameCount; ++f) {
++        const RDPINPUT_TOUCH_FRAME &frame = event->frames[f];
++        QList<QEventPoint> points;
++        bool canceled = false;
++        for (int c = 0; c < frame.contactCount; ++c) {
++            const RDPINPUT_CONTACT_DATA &contact = frame.contacts[c];
++            if (touchTrace()) {
++                qCDebug(KRDP) << "Touch: contact" << contact.contactId << "x" << contact.x << "y" << contact.y << "flags" << Qt::hex << contact.contactFlags;
++            }
++            QEventPoint::State state;
++            if (contact.contactFlags & ContactCanceled) {
++                canceled = true;
++                continue;
++            } else if (contact.contactFlags & ContactDown) {
++                state = QEventPoint::Pressed;
++            } else if (contact.contactFlags & ContactUp) {
++                state = QEventPoint::Released;
++            } else if ((contact.contactFlags & ContactUpdate) && (contact.contactFlags & ContactInContact)) {
++                state = QEventPoint::Updated;
++            } else {
++                continue; // hovering, not touching
++            }
++            const QPointF position(contact.x, contact.y);
++            points.append(QEventPoint(int(contact.contactId), state, position, position));
++        }
++        if (canceled) {
++            Q_EMIT input->inputEvent(std::make_shared<QTouchEvent>(QEvent::TouchCancel, input->touchDevice()));
++        }
++        if (!points.isEmpty()) {
++            Q_EMIT input->inputEvent(std::make_shared<QTouchEvent>(QEvent::TouchUpdate, input->touchDevice(), Qt::NoModifier, points));
++        }
++    }
++    return CHANNEL_RC_OK;
++}
++
++static UINT onTouchReleased(RdpeiServerContext *, BYTE)
++{
++    return CHANNEL_RC_OK;
++}
++
++static UINT onPenEvent(RdpeiServerContext *, const RDPINPUT_PEN_EVENT *)
++{
++    return CHANNEL_RC_OK; // not forwarded (yet)
++}
++
++TouchInput::TouchInput(RdpConnection *connection)
++    : d(std::make_unique<Private>())
++{
++    d->connection = connection;
++}
++
++TouchInput::~TouchInput()
++{
++    stop();
++}
++
++bool TouchInput::start(HANDLE virtualChannelManager)
++{
++    if (d->context) {
++        return true;
++    }
++    d->context = rdpei_server_context_new(virtualChannelManager);
++    if (!d->context) {
++        return false;
++    }
++    d->context->onClientReady = onClientReady;
++    d->context->onTouchEvent = onTouchEvent;
++    d->context->onTouchReleased = onTouchReleased;
++    d->context->onPenEvent = onPenEvent;
++    d->context->user_data = d.get();
++    if (rdpei_server_init(d->context) != CHANNEL_RC_OK) {
++        qCWarning(KRDP) << "Touch: could not open the input channel";
++        rdpei_server_context_free(d->context);
++        d->context = nullptr;
++        return false;
++    }
++    // The server speaks first; the message is queued behind the channel's
++    // create request (as Weston does it). Version 3 (pen) is what msrdc
++    // answers with; touch works from version 1.
++    if (rdpei_server_send_sc_ready(d->context, RDPINPUT_PROTOCOL_V300, SC_READY_MULTIPEN_INJECTION_SUPPORTED) != CHANNEL_RC_OK) {
++        qCWarning(KRDP) << "Touch: could not send the server ready message";
++    }
++    d->thread = std::thread([this]() {
++        HANDLE event = rdpei_server_get_event_handle(d->context);
++        while (!d->stopping) {
++            if (WaitForSingleObject(event, 100) != WAIT_OBJECT_0) {
++                continue;
++            }
++            const UINT error = rdpei_server_handle_messages(d->context);
++            if (error != CHANNEL_RC_OK) {
++                qCDebug(KRDP) << "Touch: input channel error" << error;
++                break;
++            }
++        }
++    });
++    pthread_setname_np(d->thread.native_handle(), "krdp_touch");
++    return true;
++}
++
++void TouchInput::stop()
++{
++    d->stopping = true;
++    if (d->thread.joinable()) {
++        d->thread.join();
++    }
++    if (d->context) {
++        rdpei_server_context_free(d->context);
++        d->context = nullptr;
++    }
++}
++
++}
+diff --git a/src/TouchInput.h b/src/TouchInput.h
+new file mode 100644
+index 0000000..3be4b1f
+--- /dev/null
++++ b/src/TouchInput.h
+@@ -0,0 +1,42 @@
++// SPDX-FileCopyrightText: 2026 krdp WSL patches
++//
++// SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
++
++#pragma once
++
++#include <memory>
++
++#include <winpr/wtsapi.h>
++
++#include "krdp_export.h"
++
++namespace KRdp
++{
++
++class RdpConnection;
++
++/**
++ * Touch over RDP (MS-RDPEI, the "Microsoft::Windows::RDS::Input" dynamic
++ * channel). Windows clients send real touch contacts once the server offers
++ * this channel, and emulated mouse input otherwise. Each touch frame becomes
++ * a QTouchEvent on the connection's InputHandler (same path as mouse and
++ * keys); the session passes it to KWin as touch. Pen events are not handled.
++ * KRDP_TOUCH_TRACE=1 logs every contact.
++ */
++class KRDP_NO_EXPORT TouchInput
++{
++public:
++    explicit TouchInput(RdpConnection *connection);
++    ~TouchInput();
++
++    /// Call once the dynamic virtual channel is ready.
++    bool start(HANDLE virtualChannelManager);
++    void stop();
++
++    class Private;
++
++private:
++    std::unique_ptr<Private> d;
++};
++
++}

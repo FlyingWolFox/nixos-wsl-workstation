@@ -297,6 +297,8 @@ in
               # Local: keys held when a connection ends or msrdc loses focus
               # are released (Shift stayed stuck after Shift+Meta+Down).
               ./patches/krdp-release-held-keys.patch
+              # Local: touch from RDP clients (MS-RDPEI) as KWin touch.
+              ./patches/krdp-touch-input.patch
             ];
           });
         }
