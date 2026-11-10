@@ -213,6 +213,19 @@
   (EGL dma-buf import queries), synchronisation (fences across processes),
   and what Xwayland/GLX clients do. Research project; the largest remaining
   per-frame cost for GPU apps after mesa-d3d12-buffer-shadow.patch.
+- **Own WSL kernel for udmabuf (idea, 2026-11-10).** The stock kernel
+  (6.18.33.2-microsoft-standard-WSL2) has `# CONFIG_UDMABUF is not set` and
+  `# CONFIG_DMABUF_HEAPS is not set` (/proc/config.gz), so there is no way to
+  wrap shared memory (e.g. a `wslg` DAX section) in a dmabuf; only vgem
+  buffers. Needed by the VA-API proxy (Firefox/Chromium want dmabuf export)
+  and any zero-copy frame path through the shared sections. Route: build the
+  Microsoft WSL2-Linux-Kernel config with those two options and point
+  `.wslconfig` `[wsl2] kernel=` at it. Costs: applies to every distro
+  (Ubuntu too), and WSL updates no longer bring kernel fixes (dxgkrnl, the
+  virtiofs remount) until it is rebuilt. Only when one of those projects
+  needs it, and not during measuring runs. Changing the system distro
+  (`systemDistro=`) instead gains little: Plasma uses only its PulseAudio,
+  and /init (the drive remount) ships with WSL, not with it.
 - ~~**Touchscreen as touch**~~ done 2026-11-09 (krdp-touch-input.patch):
   msrdc in RemoteApp mode answers the RDPEI input channel (protocol 3.0, 10
   contacts) and sends real contacts; krdp turns them into KWin fake-input
