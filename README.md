@@ -47,11 +47,12 @@ same module:
   bind mount (made private first, or the mount propagates over WSLg's own
   socket directory); without it Xwayland cannot start.
 
-- `user@.service` runs in `nixos-user-<uid>.slice`. All WSL2 distros share one
-  cgroup tree, and Ubuntu's systemd already owns
-  `/user.slice/user-1000.slice/user@1000.service`, so ours failed with
-  `Failed to spawn executor: Device or resource busy`. Needs a distro restart
-  (`wsl -t NixOS`) to take effect.
+- `user@.service` is back in the default `user-<uid>.slice` (2026-12-08). It
+  sat in `nixos-user-<uid>.slice` while Ubuntu's systemd owned
+  `/user.slice/user-1000.slice/user@1000.service` (all WSL2 distros share one
+  cgroup tree; ours failed with `Failed to spawn executor: Device or resource
+  busy`). Ubuntu runs without systemd now, and the renamed slice hid the
+  owner UID that rootless Docker's runc needs. See `modules/plasma-rdp.nix`.
 - WSLg's Wayland socket is linked into `$XDG_RUNTIME_DIR` so ordinary Wayland
   apps launched from a shell find it.
 

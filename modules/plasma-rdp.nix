@@ -324,16 +324,20 @@ in
   programs.kde-pim.enable = false; # akonadi, kmail, kontact
 
   # ---- systemd user manager ------------------------------------------------
-  # All WSL2 distros share one kernel and one cgroup hierarchy. Ubuntu's systemd
-  # already owns /user.slice/user-1000.slice/user@1000.service (with child
-  # cgroups and controllers enabled), so when this systemd tries to spawn its
-  # own user@1000.service into that same path the kernel's no-internal-process
-  # rule answers EBUSY ("Failed to spawn executor: Device or resource busy").
-  # Without a user manager there is no `systemctl --user`, no session bus and
-  # no Plasma. A slice name Ubuntu never uses side-steps the collision.
-  # Cost: `loginctl kill-user` no longer reaches the manager.
-  # Takes effect after a distro restart (`wsl -t NixOS`), not on switch.
-  systemd.services."user@".serviceConfig.Slice = "nixos-user-%i.slice";
+  # user@.service stays in the default user-<uid>.slice. From 2026-09 to
+  # 2026-12-08 it was moved to nixos-user-%i.slice: all WSL2 distros share one
+  # cgroup hierarchy, and Ubuntu's systemd owned
+  # /user.slice/user-1000.slice/user@1000.service, so ours failed with EBUSY
+  # ("Failed to spawn executor: Device or resource busy"). Ubuntu runs with
+  # systemd=false since 2026-11-09, so nothing else creates that path now.
+  # The rename had to go because systemd derives a peer's owner UID from the
+  # user-<uid>.slice name: without it `busctl --user status` has no
+  # OwnerUID, rootless runc concludes it is real root, asks the system bus
+  # for its container scopes and is denied (modules/dev-host.nix). If a
+  # systemd-enabled distro running uid 1000 comes back, the collision returns:
+  # whichever distro starts its user manager second gets EBUSY, and that can
+  # be NixOS. Changes apply after a distro restart
+  # (`wsl -t NixOS`), not on switch.
 
   # WSLg publishes its Wayland socket in /mnt/wslg/runtime-dir, but under
   # systemd logind mounts a fresh tmpfs on $XDG_RUNTIME_DIR, hiding it. Link it
