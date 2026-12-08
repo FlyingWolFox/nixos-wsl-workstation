@@ -28,7 +28,7 @@
     man-db
     uv
     # pkgs.system is deprecated in favour of stdenv.hostPlatform.system
-    inputs.claude-code.packages.${pkgs.stdenv.hostPlatform.system}.default
+    inputs.llm-agents.packages.${pkgs.stdenv.hostPlatform.system}.claude-code
 
     # required by the `k`, urlencode and urldecode aliases below
     kubectl
