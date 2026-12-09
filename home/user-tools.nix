@@ -81,6 +81,14 @@ in
     (pkgs.writeShellScriptBin "opencode2" ''exec ${lib.getExe agents.opencode} "$@"'')
     # Claude Code's status line (statusLine in ~/.claude/settings.json).
     agents.ccstatusline
+    # Orca IDE: `orca-ide` starts the app, `orca` is its CLI. Not the
+    # AppImage: appimage-run's sandbox replaces /init, which WSL's binfmt
+    # entry for Windows executables resolves per process (no F flag), so no
+    # .exe ran from Orca's terminals (az, op, reg.exe; Claude Code quit over
+    # the garbled policy lookup), and its no_new_privs flag blocked sudo.
+    # Trails upstream by about a day; updates with `nix flake update
+    # llm-agents`. Its data stays in ~/.config/orca.
+    agents.orca
 
     # Former uv tools.
     pkgsUnstable.ruff
