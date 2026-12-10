@@ -42,6 +42,9 @@
   # Overridable because 2200+ is a range ad-hoc relays land on -- a stale
   # `socat TCP-LISTEN:2201` once stopped a VM from starting.
 , hostSshPort ? (2200 + id)
+  # Consumed by modules/microvm-host.nix (host-side firewall), not by the
+  # guest; accepted here so the registry can pass it through.
+, access ? { }
   # Per-VM host state that must outlive the VM (SSH host keys, volumes).
   # Root-owned now that systemd owns the VM lifecycle.
 , stateDir ? "/var/lib/agent-vms/${name}"
