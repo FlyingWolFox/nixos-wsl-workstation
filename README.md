@@ -146,3 +146,12 @@ of names you list into nft sets; connections to them are marked and routed
 through Tailscale, the rest of the block through the other VPN, and
 addresses in neither list are logged or refused. The module header explains
 the rules, and the options document a staged rollout.
+
+## License
+
+GPL-2.0-only; see `LICENSE`. The patches under `modules/patches/` change
+other projects (krdp, kpipewire and KWin from KDE, Mesa, FreeRDP, OpenVPN);
+each is offered under its upstream project's license, so it can go upstream.
+Some are upstream's own fixes, carried until a release has them; their
+headers name the authors. `pkgs/` only packages third-party software, which
+keeps its own license.
