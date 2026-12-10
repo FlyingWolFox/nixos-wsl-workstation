@@ -31,7 +31,7 @@
 # - The d3d12 driver dlopens libd3d12.so/libdxcore.so by name and only
 #   LD_LIBRARY_PATH=/run/opengl-driver/lib makes them visible (nothing on
 #   NixOS-WSL puts them on a default path; wsl.useWindowsDriver in
-#   configuration.nix links them in). Plasma runs kwin_wayland through a
+#   wsl-host.nix links them in). Plasma runs kwin_wayland through a
 #   NixOS security wrapper (cap_sys_nice) that scrubs that variable, so the
 #   KWin unit puts the patched package ahead of /run/wrappers/bin. Cost:
 #   KWin cannot raise its thread priority. (An rpath-patched Mesa copy was

@@ -18,7 +18,9 @@
 #
 # Host-side counterpart (bridge, NAT, nftables logging, DNS logging, the
 # per-VM socket proxy for Windows) lives in modules/microvm-host.nix.
-{ inputs, nixpkgs, system }:
+# commonModules: the host config's modules for every VM (authorized keys,
+# say), next to modules/base.nix.
+{ inputs, nixpkgs, system, commonModules ? [ ] }:
 
 { name
 , id
@@ -64,6 +66,7 @@ nixpkgs.lib.nixosSystem {
     inputs.microvm.nixosModules.microvm
     inputs.home-manager.nixosModules.home-manager
     ../modules/base.nix
+  ] ++ commonModules ++ [
 
     ({ config, lib, pkgs, ... }: {
       networking.hostName = "agent-${name}";

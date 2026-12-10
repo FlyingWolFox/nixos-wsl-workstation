@@ -103,9 +103,7 @@
   # basic configuration of git, please change to your own
   programs.git = {
     enable = true;
-    # don't use this, do per-project setup due to multiple identities
-    #userName = "...";
-    #userEmail = "...";
+    # No identity here: it's set per repo, for multiple identities.
   };
 
   # starship - an customizable prompt for any shell
