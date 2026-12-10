@@ -45,6 +45,14 @@ in
     };
   };
 
+  # ---- Color emoji -----------------------------------------------------------
+  # For every GUI app, on WSLg or in Plasma. fontconfig's emoji default is
+  # Noto Color Emoji, but nothing installs it: fonts.enableDefaultPackages is
+  # off and Plasma adds only noto-fonts and hack-font. Without it apps fall
+  # back to monochrome glyphs (Noto Sans Symbols 2, DejaVu Sans) or tofu.
+  # Running apps cache the font list: restart them after a switch.
+  fonts.packages = [ pkgs.noto-fonts-color-emoji ];
+
   # ---- Secret Service: ksecretd ----------------------------------------------
   # KWallet's daemon also implements org.freedesktop.secrets (libsecret:
   # secret-tool, gh, browsers, VS Code), but kwallet ships no activation file
