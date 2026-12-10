@@ -56,11 +56,16 @@
       # world-readable Nix store.
       test -f ~/.env.fish; and source ~/.env.fish
 
-      # Windows Terminal: report the cwd, so new tabs and panes open there.
+      # Windows Terminal: report the cwd, so duplicated tabs and panes
+      # (Ctrl+Shift+D, Alt+Shift+D) open there. A plain new tab
+      # (Ctrl+Shift+T, the + button) always uses the profile's directory.
+      # Reported once at startup too: a shell that never cds would otherwise
+      # report nothing, and its duplicates would fall back to ~.
       if test -n "$WT_SESSION"
           function __wt_store_cwd --on-variable PWD
               printf "\e]9;9;%s\e\\" (wslpath -w "$PWD")
           end
+          __wt_store_cwd
       end
     '';
 
