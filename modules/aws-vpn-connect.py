@@ -10,8 +10,10 @@ The flow, after samm-git/aws-vpn-client's aws-connect.sh:
    Windows SSO satisfies Conditional Access there; a browser on Linux is
    refused (AADSTS53003). Entra posts the SAMLResponse to
    http://127.0.0.1:35001, which WSL's localhost forwarding carries to the
-   listener here. If the headless sign-in doesn't finish, the URL is opened
-   in the default Windows browser, to finish by hand.
+   listener here. A headless sign-in that doesn't finish is tried again
+   (Windows' AWS VPN Client, while it runs, can take port 35001 on the
+   Windows side). If none finishes, the URL is opened in the default Windows
+   browser, to finish by hand.
 4. Exec the patched OpenVPN with password "CRV1::<sid>::<SAMLResponse>".
 
 The tunnel never re-authenticates (the profiles set reneg-sec 0): when it
@@ -44,7 +46,11 @@ LOCK_FILE = "/run/aws-vpn-signin.lock"
 WIN_DIR = "/mnt/c"
 FIREFOX = "/mnt/c/Program Files/Mozilla Firefox/firefox.exe"
 POWERSHELL = "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"
-EXPLORER = "/mnt/c/Windows/explorer.exe"
+# Opens a URL in the default browser as given. explorer.exe doesn't: it
+# parses the query string (?, &) and opens Documents instead.
+RUNDLL32 = "/mnt/c/Windows/System32/rundll32.exe"
+# Between headless attempts, for the Windows side to free port 35001.
+RETRY_PAUSE = 10
 # Profile options that the flow below replaces or that would prompt. Whole
 # option names only: `remote` must not catch `remote-cert-tls`.
 DROP = re.compile(
@@ -167,23 +173,31 @@ def stop_headless_firefox(profile_marker):
     )
 
 
-def sign_in(url, request_id, args):
-    marker = args.firefox_profile_marker
-    log("signing in with headless Windows Firefox")
+def headless_sign_in(url, request_id, args):
     subprocess.Popen(
         [FIREFOX, "--headless", "--no-remote", "--profile",
          args.firefox_profile, url],
         cwd=WIN_DIR, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
     try:
-        response = wait_for_response(request_id, args.headless_timeout)
+        return wait_for_response(request_id, args.headless_timeout)
     finally:
-        stop_headless_firefox(marker)
-    if response:
-        return response
+        stop_headless_firefox(args.firefox_profile_marker)
+
+
+def sign_in(url, request_id, args):
+    for attempt in range(1, args.headless_attempts + 1):
+        if attempt > 1:
+            time.sleep(RETRY_PAUSE)
+        log(f"signing in with headless Windows Firefox "
+            f"(attempt {attempt} of {args.headless_attempts})")
+        response = headless_sign_in(url, request_id, args)
+        if response:
+            return response
     log("headless sign-in did not finish; opening it in the default "
         "Windows browser, to finish by hand")
-    subprocess.Popen([EXPLORER, url], cwd=WIN_DIR,
+    subprocess.Popen([RUNDLL32, "url.dll,FileProtocolHandler", url],
+                     cwd=WIN_DIR,
                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     return wait_for_response(request_id, args.manual_timeout)
 
@@ -254,6 +268,7 @@ def main():
     p.add_argument("--firefox-profile-marker", required=True,
                    help="text in that path that identifies its processes")
     p.add_argument("--headless-timeout", type=int, default=90)
+    p.add_argument("--headless-attempts", type=int, default=2)
     p.add_argument("--manual-timeout", type=int, default=300)
     p.add_argument("openvpn_args", nargs="*",
                    help="extra OpenVPN options for the tunnel")
