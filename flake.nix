@@ -78,6 +78,8 @@
         shell = ./home/shell.nix;
         # Python tools, npm/bun globals and agent CLIs, declared.
         user-tools = ./home/user-tools.nix;
+        # Desktop apps for WSLg and the Plasma session (VS Code, ...).
+        gui-apps = ./home/gui-apps.nix;
       };
 
       lib = {

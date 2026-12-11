@@ -23,6 +23,7 @@ things. Most modules assume the default NixOS-WSL user, `nixos`.
 | `nixosModules.vpn-split` | `modules/vpn-split.nix` | One address block split between Tailscale and another VPN by DNS name (`networking.vpnSplit.*`) |
 | `homeModules.common` | `home/common.nix` | The home-manager environment shared with the agent VMs |
 | `homeModules.{dev-tools,shell,user-tools}` | `home/*.nix` | Host CLI tools, shell integration with Windows Terminal, declared agent CLIs |
+| `homeModules.gui-apps` | `home/gui-apps.nix` | Desktop apps for WSLg and the Plasma session (VS Code) |
 | `lib.mkAgentVm` | `lib/mkAgentVm.nix` | Agent VM factory (cloud-hypervisor, virtiofs, TAP) |
 | `packages.mesa-d3d12` | `pkgs/mesa-d3d12.nix` | Mesa with d3d12/dzn only, no LLVM, with WSL fixes |
 
