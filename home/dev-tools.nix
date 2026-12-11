@@ -153,6 +153,8 @@ in
       k9s
       act
       dive
+      # Apollo GraphQL CLI
+      rover
 
       # databases: clients (psql for ~/.pg_service.conf, redis-cli) and
       # pgbouncer, for a local DB proxy

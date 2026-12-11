@@ -1,10 +1,11 @@
 # Desktop apps for the host, shown through WSLg now and in the Plasma
 # session (modules/plasma-rdp.nix) later. Host-only: the agent VMs are
 # reached over SSH and have no display.
+# mpv is in dev-tools.nix.
 #
 # Their settings and data stay mutable in ~/.config, like on any desktop;
 # only the programs are declared here.
-{ lib, pkgs, inputs, ... }:
+{ lib, pkgs, pkgsUnstable, inputs, ... }:
 
 let
   # Unfree packages come from a second import of nixpkgs-unstable that
@@ -69,5 +70,12 @@ in
   home.packages = [
     vscode
     code-win
+
+    # SQLite browser; SQLiteStudio renamed itself Letos with 4.0, and
+    # keeps its config in ~/.config/letos.org (3.x used ~/.config/SalSoft).
+    # Unstable: stable has only SQLiteStudio 3.4.
+    pkgsUnstable.letos
+    # Disk usage browser.
+    pkgs.qdirstat
   ];
 }
