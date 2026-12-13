@@ -69,6 +69,37 @@ let
 
   upstreamFile = "/run/dnsmasq-host/upstream.conf";
 
+  # A reload of nftables (any rebuild that changes a table) recreates the
+  # tables, and the addresses dnsmasq learned are gone. An app that keeps
+  # a resolved address (pgbouncer) would then send Tailscale-side traffic
+  # the main way until it looks the name up again. So the reload saves the
+  # learned sets first and puts their entries back after, each with the
+  # lifetime it had left.
+  learnedSets = [ "tsdns" "maindns" ];
+  savedSets = "/run/vpn-split-learned.json";
+  saveLearnedSets = pkgs.writeShellScript "vpn-split-save-sets" ''
+    ${pkgs.nftables}/bin/nft -j list table inet vpn-split > ${savedSets}.tmp 2>/dev/null \
+      && mv ${savedSets}.tmp ${savedSets} || rm -f ${savedSets}.tmp
+    exit 0
+  '';
+  restoreLearnedSets = pkgs.writeShellScript "vpn-split-restore-sets" ''
+    [ -s ${savedSets} ] || exit 0
+    ${pkgs.jq}/bin/jq -r --argjson sets '${builtins.toJSON learnedSets}' '
+      .nftables[] | select(.set) | .set | select(.name as $n | $sets | index($n))
+      | .name as $n | (.elem // [])[] | .elem
+      | select(type == "object" and .expires > 0)
+      | "add element inet vpn-split \($n) { \(.val) timeout \(.expires)s }"
+    ' ${savedSets} > ${savedSets}.nft || exit 0
+    n=$(wc -l < ${savedSets}.nft)
+    if [ "$n" -gt 0 ]; then
+      ${pkgs.nftables}/bin/nft -f ${savedSets}.nft \
+        && echo "vpn-split: restored $n learned address(es) after the reload" \
+        || echo "vpn-split: could not restore the learned addresses" >&2
+    fi
+    rm -f ${savedSets} ${savedSets}.nft
+    exit 0
+  '';
+
   dnsmasqConf = pkgs.writeText "dnsmasq-host.conf" ''
     port=53
     # ${containerResolver}: for containers (see containerResolver). Added to
@@ -390,6 +421,11 @@ in
 
     # The host's resolver. Separate from services.dnsmasq, which serves the
     # MicroVMs on br-agents (microvm-host.nix).
+    systemd.services.nftables.serviceConfig.ExecReload = lib.mkMerge [
+      (lib.mkBefore [ saveLearnedSets ])
+      (lib.mkAfter [ restoreLearnedSets ])
+    ];
+
     systemd.services.dnsmasq-host = {
       description = "DNS resolver for this host, feeding the VPN split";
       wantedBy = [ "multi-user.target" ];
