@@ -53,19 +53,20 @@ let
     # No sandboxing: interop (.exe) breaks in a sandbox. Neither PrivateTmp
     # nor a changed root.
     serviceConfig = {
-      ExecStart = lib.escapeShellArgs [
+      ExecStart = lib.escapeShellArgs ([
         "${connect}/bin/aws-vpn-connect"
         "--openvpn" "${openvpnAws}/bin/openvpn"
         "--profile" "/var/lib/aws-vpn/${name}.ovpn"
         "--dev" p.dev
         "--firefox-profile" cfg.firefoxProfile
         "--firefox-profile-marker" "nixos-aws-vpn"
+      ] ++ lib.optionals (cfg.socketMark != null) [ "--mark" cfg.socketMark ] ++ [
         "--"
         # Routes only; DNS is handled separately, and nothing may take the
         # default route.
         "--pull-filter" "ignore" "redirect-gateway"
         "--pull-filter" "ignore" "dhcp-option"
-      ];
+      ]);
       RuntimeDirectory = "aws-vpn-${name}";
       RuntimeDirectoryMode = "0700";
       StateDirectory = "aws-vpn";
@@ -120,6 +121,16 @@ in
       type = lib.types.bool;
       default = false;
       description = "Start every profile at boot, not only by hand.";
+    };
+    socketMark = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      example = "0x20000000";
+      description = ''
+        Firewall mark on OpenVPN's own socket (`--mark`), also used to look
+        up the path MTU. Lets another VPN exempt the tunnels' outer packets
+        (mullvad.nix sets it).
+      '';
     };
   };
 

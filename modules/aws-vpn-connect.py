@@ -86,15 +86,18 @@ def read_profile(path):
     return remote, proto, "\n".join(keep) + "\n"
 
 
-def path_mtu(server):
+def path_mtu(server, mark=None):
     """MTU of the interface that leads to the VPN server.
 
     WSL's eth0 is smaller than the 1500 the server pushes (1360 here), and
     Windows' NAT for WSL drops the fragments of oversized UDP. Small packets
     get through and anything full-sized (a TLS certificate chain) stalls.
+    With a socket mark, the route its packets take.
     """
-    out = subprocess.run(["ip", "-o", "route", "get", server],
-                         capture_output=True, text=True, check=True).stdout
+    cmd = ["ip", "-o", "route", "get", server]
+    if mark:
+        cmd += ["mark", mark]
+    out = subprocess.run(cmd, capture_output=True, text=True, check=True).stdout
     dev = re.search(r"\bdev (\S+)", out).group(1)
     with open(f"/sys/class/net/{dev}/mtu", encoding="ascii") as f:
         return int(f.read())
@@ -226,7 +229,7 @@ def challenge_once(args, rundir, config, host, port, proto):
     name = f"{secrets.token_hex(12)}.{host}"
     try:
         server = socket.getaddrinfo(name, port, socket.AF_INET)[0][4][0]
-        mtu = path_mtu(server)
+        mtu = path_mtu(server, args.mark)
     except (OSError, subprocess.CalledProcessError) as e:
         log(f"can't reach {host} yet: {e}")
         return None
@@ -243,6 +246,8 @@ def challenge_once(args, rundir, config, host, port, proto):
         # Clamp TCP segments so the encrypted UDP fits the path unfragmented.
         "--mssfix", str(mtu), "mtu",
     ]
+    if args.mark:
+        common += ["--mark", str(int(args.mark, 0))]
     auth1 = os.path.join(rundir, "auth-challenge")
     write_private(auth1, f"N/A\nACS::{SAML_PORT}\n")
     try:
@@ -288,6 +293,7 @@ def main():
                    help="text in that path that identifies its processes")
     p.add_argument("--headless-timeout", type=int, default=90)
     p.add_argument("--headless-attempts", type=int, default=2)
+    p.add_argument("--mark", help="firewall mark for OpenVPN's socket")
     p.add_argument("--manual-timeout", type=int, default=300)
     p.add_argument("openvpn_args", nargs="*",
                    help="extra OpenVPN options for the tunnel")
