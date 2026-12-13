@@ -180,6 +180,19 @@ in
         example = { "dev.example.com" = "10.20.0.2"; };
         description = "Private zones and their resolvers on the Tailscale side.";
       };
+      maxSegmentSize = lib.mkOption {
+        type = lib.types.nullOr (lib.types.ints.between 536 1240);
+        default = null;
+        example = 1160;
+        description = ''
+          Clamp TCP through tailscale0 to this MSS, both ways: outgoing SYNs
+          (what the far side sends) and incoming SYN-ACKs (what this host
+          and its VMs send). Null clamps outgoing SYNs to tailscale0's MTU
+          only. For a Tailscale direct path whose MTU is below what
+          Tailscale assumes (1280 inside): full-size packets are lost while
+          handshakes and pings pass. Over WSL's NAT and Wi-Fi it varies.
+        '';
+      };
     };
     main = {
       names = lib.mkOption {
@@ -285,7 +298,17 @@ in
           meta mark and ${mark} != ${mark} return
           oifname != "tailscale0" counter drop
           tcp flags syn / syn,rst counter tcp option maxseg size set rt mtu
+          ${lib.optionalString (cfg.tailscale.maxSegmentSize != null) "tcp flags syn / syn,rst tcp option maxseg size > ${toString cfg.tailscale.maxSegmentSize} counter tcp option maxseg size set ${toString cfg.tailscale.maxSegmentSize}"}
         }
+      '' + lib.optionalString (cfg.tailscale.maxSegmentSize != null) ''
+
+        # The other half of maxSegmentSize: SYN-ACKs coming back through
+        # tailscale0 set the segment size this host and its VMs send.
+        chain clamp-in {
+          type filter hook prerouting priority mangle; policy accept;
+          iifname "tailscale0" tcp flags syn,ack / syn,ack,rst tcp option maxseg size > ${toString cfg.tailscale.maxSegmentSize} counter tcp option maxseg size set ${toString cfg.tailscale.maxSegmentSize}
+        }
+      '' + ''
 
         chain postrouting {
           type nat hook postrouting priority srcnat; policy accept;
