@@ -161,19 +161,38 @@ def wait_for_response(request_id, seconds):
 
 
 def stop_headless_firefox(profile_marker):
+    """Stop every Firefox on the sign-in profile and wait until it is gone.
+
+    Stop-Process returns before Windows has ended the process, and a Firefox
+    started meanwhile finds the profile still locked ("Firefox is already
+    running"). Windows processes also outlive WSL restarts and crashed
+    units, so a leftover can hold the profile until it is killed. Returns
+    how many were stopped (None if PowerShell didn't answer in time).
+    """
     script = (
-        "Get-CimInstance Win32_Process -Filter \"Name='firefox.exe'\" | "
-        f"Where-Object {{ $_.CommandLine -like '*{profile_marker}*' }} | "
-        "ForEach-Object { Stop-Process -Id $_.ProcessId -Force }"
+        "$p = @(Get-CimInstance Win32_Process -Filter \"Name='firefox.exe'\" | "
+        f"Where-Object {{ $_.CommandLine -like '*{profile_marker}*' }}); "
+        "$p | ForEach-Object { Stop-Process -Id $_.ProcessId -Force "
+        "-ErrorAction SilentlyContinue }; "
+        "$p | ForEach-Object { Wait-Process -Id $_.ProcessId -Timeout 20 "
+        "-ErrorAction SilentlyContinue }; "
+        "$p.Count"
     )
-    subprocess.run(
-        [POWERSHELL, "-NoProfile", "-NonInteractive", "-Command", script],
-        cwd=WIN_DIR, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        timeout=60, check=False,
-    )
+    try:
+        out = subprocess.run(
+            [POWERSHELL, "-NoProfile", "-NonInteractive", "-Command", script],
+            cwd=WIN_DIR, capture_output=True, text=True, timeout=60,
+            check=False,
+        ).stdout.strip()
+    except subprocess.TimeoutExpired:
+        log("stopping the sign-in Firefox took over 60 s; going on")
+        return None
+    return int(out) if out.isdigit() else 0
 
 
 def headless_sign_in(url, request_id, args):
+    if stop_headless_firefox(args.firefox_profile_marker):
+        log("stopped a sign-in Firefox left over from an earlier run")
     subprocess.Popen(
         [FIREFOX, "--headless", "--no-remote", "--profile",
          args.firefox_profile, url],
