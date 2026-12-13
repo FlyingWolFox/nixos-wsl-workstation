@@ -67,6 +67,8 @@ let
   nftset = names: set: lib.optionalString (names != [ ])
     "nftset=/${lib.concatStringsSep "/" names}/4#inet#vpn-split#${set}";
 
+  upstreamFile = "/run/dnsmasq-host/upstream.conf";
+
   dnsmasqConf = pkgs.writeText "dnsmasq-host.conf" ''
     port=53
     # ${containerResolver}: for containers (see containerResolver). Added to
@@ -77,7 +79,10 @@ let
     no-poll
     no-negcache
     cache-size=1000
-    server=${cfg.upstream}
+    # The default upstream (cfg.upstream) is in a file that other modules
+    # may rewrite at runtime, then SIGHUP dnsmasq (mullvad.nix, while its
+    # tunnel is up). Domain servers below still win for their domains.
+    servers-file=${upstreamFile}
     ${lib.concatStringsSep "\n" (lib.mapAttrsToList (domain: server: "server=/${domain}/${server}")
       (cfg.tailscale.resolvers // cfg.resolvers))}
     ${nftset cfg.tailscale.names "tsdns"}
@@ -120,6 +125,16 @@ in
       type = lib.types.str;
       default = "10.255.255.254";
       description = "dnsmasq's upstream. The default is WSL's DNS proxy (Windows DNS).";
+    };
+    upstreamFile = lib.mkOption {
+      type = lib.types.str;
+      readOnly = true;
+      default = upstreamFile;
+      description = ''
+        dnsmasq's servers-file with the default upstream. Written with
+        `server=''${upstream}` at boot (when missing); another module may
+        rewrite it and then `systemctl reload dnsmasq-host`.
+      '';
     };
     resolvers = lib.mkOption {
       type = lib.types.attrsOf lib.types.str;
@@ -362,6 +377,13 @@ in
       # next lookups fill them again.
       unitConfig.ReloadPropagatedFrom = [ "nftables.service" ];
       serviceConfig = {
+        # Kept across restarts (a switch restarts dnsmasq), so an upstream
+        # set at runtime stays; only written when missing, i.e. at boot.
+        RuntimeDirectory = "dnsmasq-host";
+        RuntimeDirectoryPreserve = true;
+        ExecStartPre = pkgs.writeShellScript "dnsmasq-host-upstream" ''
+          [ -e ${upstreamFile} ] || echo "server=${cfg.upstream}" > ${upstreamFile}
+        '';
         ExecStart = "${pkgs.dnsmasq}/bin/dnsmasq --keep-in-foreground --conf-file=${dnsmasqConf}";
         ExecReload = "${pkgs.coreutils}/bin/kill -HUP $MAINPID";
         Restart = "always";
