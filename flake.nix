@@ -67,6 +67,9 @@
         # One address block split between Tailscale and another VPN, by
         # name (options: networking.vpnSplit.*).
         vpn-split = ./modules/vpn-split.nix;
+        # Mullvad VPN (daemon and GUI) patched to coexist with Tailscale,
+        # vpn-split and the AWS tunnels (options: services.mullvadCoexist.*).
+        mullvad = ./modules/mullvad.nix;
       };
 
       homeModules = lib.mapAttrs (_: withInputs) {

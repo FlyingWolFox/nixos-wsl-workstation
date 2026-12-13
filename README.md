@@ -21,6 +21,7 @@ things. Most modules assume the default NixOS-WSL user, `nixos`.
 | `nixosModules.microvm-host` | `modules/microvm-host.nix` | Host side of the agent VMs: bridge, NAT, egress logging, per-VM grants (`agentVms.*`) |
 | `nixosModules.aws-vpn` | `modules/aws-vpn.nix` | AWS Client VPN on OpenVPN with the SAML patch, signing in through Windows' Firefox (`services.awsVpnSaml.*`) |
 | `nixosModules.vpn-split` | `modules/vpn-split.nix` | One address block split between Tailscale and another VPN by DNS name (`networking.vpnSplit.*`) |
+| `nixosModules.mullvad` | `modules/mullvad.nix` | Mullvad VPN, patched to coexist with Tailscale, vpn-split and the AWS tunnels; DNS through the tunnel via vpn-split's dnsmasq (`services.mullvadCoexist.*`) |
 | `homeModules.common` | `home/common.nix` | The home-manager environment shared with the agent VMs |
 | `homeModules.{dev-tools,shell,user-tools}` | `home/*.nix` | Host CLI tools, shell integration with Windows Terminal, declared agent CLIs |
 | `homeModules.gui-apps` | `home/gui-apps.nix` | Desktop apps for WSLg and the Plasma session (VS Code, Letos, QDirStat) |

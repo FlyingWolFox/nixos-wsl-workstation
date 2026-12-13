@@ -1,0 +1,91 @@
+diff -ru a/talpid-core/src/firewall/linux.rs b/talpid-core/src/firewall/linux.rs
+--- a/talpid-core/src/firewall/linux.rs
++++ b/talpid-core/src/firewall/linux.rs
+@@ -53,6 +53,10 @@
+     #[error("Failed to set firewall rules")]
+     NetfilterTableNotSetError,
+ 
++    /// An interface name in TALPID_FIREWALL_ALLOW_INTERFACES contains a NUL byte.
++    #[error("Invalid interface name in TALPID_FIREWALL_ALLOW_INTERFACES: \"{0}\"")]
++    InvalidInterfaceName(String),
++
+     /// Unable to translate network interface name into index.
+     #[error("Unable to translate network interface name \"{0}\" into index")]
+     LookupIfaceIndexError(String, #[source] crate::linux::IfaceIndexLookupError),
+@@ -504,6 +508,36 @@
+             &allow_interface_rule(&self.in_chain, Direction::In, LOOPBACK_IFACE_NAME)?,
+             nftnl::MsgType::Add,
+         );
++        self.add_allowed_interface_rules()?;
++        Ok(())
++    }
++
++    /// TALPID_FIREWALL_ALLOW_INTERFACES: interface names (space or comma
++    /// separated) whose traffic is accepted like loopback's, in and out and
++    /// forwarded either way: the tunnels of other VPNs that must keep
++    /// working. Matched by name, so the interfaces may come and go.
++    fn add_allowed_interface_rules(&mut self) -> Result<()> {
++        let names = env::var("TALPID_FIREWALL_ALLOW_INTERFACES").unwrap_or_default();
++        for name in names.split([' ', ',']).filter(|name| !name.is_empty()) {
++            let rules = [
++                (&self.out_chain, expr::Meta::OifName),
++                (&self.in_chain, expr::Meta::IifName),
++                (&self.forward_chain, expr::Meta::OifName),
++                (&self.forward_chain, expr::Meta::IifName),
++            ];
++            for (chain, meta) in rules {
++                let iface = std::ffi::CString::new(name)
++                    .map_err(|_| Error::InvalidInterfaceName(name.to_owned()))?;
++                let mut rule = Rule::new(chain);
++                rule.add_expr(&meta);
++                rule.add_expr(&expr::Cmp::new(
++                    expr::CmpOp::Eq,
++                    expr::InterfaceName::Exact(iface),
++                ));
++                add_verdict(&mut rule, &Verdict::Accept);
++                self.batch.add(&rule, nftnl::MsgType::Add);
++            }
++        }
+         Ok(())
+     }
+ 
+diff -ru a/talpid-routing/src/unix/linux.rs b/talpid-routing/src/unix/linux.rs
+--- a/talpid-routing/src/unix/linux.rs
++++ b/talpid-routing/src/unix/linux.rs
+@@ -1,4 +1,5 @@
+ use std::collections::{BTreeMap, HashSet};
++use std::env;
+ use std::io;
+ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+ use std::sync::LazyLock;
+@@ -65,12 +66,28 @@
+ });
+ 
+ fn all_rules(fwmark: u32, table: u32) -> [RuleMessage; 4] {
+-    [
++    let mut rules = [
+         no_fwmark_rule_v4(fwmark, table),
+         no_fwmark_rule_v6(fwmark, table),
+         SUPPRESS_RULE_V4.clone(),
+         SUPPRESS_RULE_V6.clone(),
+-    ]
++    ];
++    // TALPID_ROUTING_RULE_PRIORITY=N: the suppress rule gets priority N and
++    // the fwmark rule N+1, instead of the kernel's default (just ahead of
++    // every existing rule). Used to place them after another VPN's rules.
++    if let Some(priority) = env::var("TALPID_ROUTING_RULE_PRIORITY")
++        .ok()
++        .and_then(|value| value.trim().parse::<u32>().ok())
++    {
++        for rule in rules.iter_mut() {
++            let is_suppress = rule
++                .attributes
++                .contains(&RuleAttribute::SuppressPrefixLen(0));
++            let rule_priority = if is_suppress { priority } else { priority + 1 };
++            rule.attributes.push(RuleAttribute::Priority(rule_priority));
++        }
++    }
++    rules
+ }
+ 
+ /// Create a routing rule that directs IPv4 packets without
