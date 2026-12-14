@@ -77,5 +77,12 @@ in
     pkgsUnstable.letos
     # Disk usage browser.
     pkgs.qdirstat
+
+    # DBeaver Community; data in ~/.local/share/DBeaverData. Unstable, so a
+    # workspace from a current DBeaver elsewhere opens in the same or a
+    # newer version. 26.3 is built for Java 25, and the package still runs
+    # it on OpenJDK 21 (UnsupportedClassVersionError at start); drop the
+    # override once nixpkgs moves it.
+    (pkgsUnstable.dbeaver-bin.override { openjdk21 = pkgsUnstable.openjdk25; })
   ];
 }
