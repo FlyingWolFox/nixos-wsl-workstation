@@ -48,7 +48,7 @@
 # it, so KWin runs on mesaGpu, which skips or drops stencil writes.
 #
 # Host-only: the agent VMs have no use for a desktop.
-{ config, lib, pkgs, utils, ... }:
+{ config, lib, pkgs, pkgsUnstable, utils, ... }:
 
 let
   # Geometry of the virtual monitor krdp asks KWin for, in pixels: the
@@ -136,9 +136,15 @@ let
   # mesa-d3d12-buffer-shadow.patch: scrolling ~60 fps like llvmpipe, WebGL
   # 4-6x llvmpipe, 15 min soak without device loss; stencil-based rendering
   # (Google Maps 3D) comes out wrong. ~/rdp-work/firefox has the tools.
+  #
+  # From unstable, which gets Firefox releases first: a profile copied from
+  # another Firefox opens only in the same or a newer version. The d3d12
+  # Mesa stays on stable and runs fine inside it (newer glibc and libdrm
+  # are backward compatible). On WSLg it runs on Wayland (checked with
+  # MOZ_ENABLE_WAYLAND=1: two windows, menus, dropdowns and dialogs work).
   firefoxGpu =
     let
-      ff = pkgs.wrapFirefox pkgs.firefox-unwrapped {
+      ff = pkgsUnstable.wrapFirefox pkgsUnstable.firefox-unwrapped {
         extraPrefs = ''
           if (getenv("MOZ_GPU_RUN")) {
             defaultPref("gfx.webrender.all", true);
