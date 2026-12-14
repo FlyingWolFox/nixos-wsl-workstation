@@ -56,6 +56,13 @@
       # world-readable Nix store.
       test -f ~/.env.fish; and source ~/.env.fish
 
+      # Orca exports fish_history=orca_<id> to each terminal, so every pane
+      # starts with an empty history of its own. Use the shared one, as the
+      # Ubuntu config did. Erasing it also unexports it for child shells.
+      if string match -q 'orca_*' -- "$fish_history"
+          set -e fish_history
+      end
+
       # Windows Terminal: report the cwd, so duplicated tabs and panes
       # (Ctrl+Shift+D, Alt+Shift+D) open there. A plain new tab
       # (Ctrl+Shift+T, the + button) always uses the profile's directory.
