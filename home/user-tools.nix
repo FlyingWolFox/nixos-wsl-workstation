@@ -74,6 +74,7 @@ in
   home.packages = [
     # Agent CLIs, from llm-agents.nix like claude-code and codex.
     agents.antigravity-cli # agy
+    agents.autolith
     agents.cursor-agent
     agents.opencode
     # opencode's installer also put an `opencode2` next to it that just runs
@@ -81,6 +82,9 @@ in
     (pkgs.writeShellScriptBin "opencode2" ''exec ${lib.getExe agents.opencode} "$@"'')
     # Claude Code's status line (statusLine in ~/.claude/settings.json).
     agents.ccstatusline
+    # T3 Code: `t3` is the CLI and server, `t3code-desktop` the desktop app.
+    agents.t3code
+    agents.t3code-desktop
     # Orca IDE: `orca-ide` starts the app, `orca` is its CLI. Not the
     # AppImage: appimage-run's sandbox replaces /init, which WSL's binfmt
     # entry for Windows executables resolves per process (no F flag), so no
