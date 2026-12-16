@@ -680,6 +680,12 @@ in
         # WSLg's sockets must not leak into the session: Plasma apps have to
         # talk to our KWin, not to Weston.
         unset DISPLAY WAYLAND_DISPLAY
+        # Nor the terminal this was started from: startplasma imports the
+        # environment into the user manager, and a Windows Terminal
+        # session's variables made every Plasma terminal look like one
+        # (shells then send it cwd reports, home/shell.nix).
+        unset WT_SESSION WT_PROFILE_ID WSLENV
+        systemctl --user unset-environment WT_SESSION WT_PROFILE_ID WSLENV 2>/dev/null || true
         # The same for the user manager, where wslg-environment puts them for
         # the WSLg-side daemons (modules/wslg-desktop.nix). Those daemons go
         # too: plasmashell must own org.freedesktop.Notifications, and a

@@ -68,9 +68,11 @@
       # (Ctrl+Shift+T, the + button) always uses the profile's directory.
       # Reported once at startup too: a shell that never cds would otherwise
       # report nothing, and its duplicates would fall back to ~.
+      # wslpath by its full path: WSL puts it in /bin, which a Plasma
+      # session's PATH doesn't have.
       if test -n "$WT_SESSION"
           function __wt_store_cwd --on-variable PWD
-              printf "\e]9;9;%s\e\\" (wslpath -w "$PWD")
+              printf "\e]9;9;%s\e\\" (/bin/wslpath -w "$PWD")
           end
           __wt_store_cwd
       end
