@@ -13,7 +13,7 @@ let
   # flake's pkgsUnstable is the plain legacyPackages and refuses them.
   unfree = import inputs.nixpkgs-unstable {
     inherit (pkgs.stdenv.hostPlatform) system;
-    config.allowUnfreePredicate = p: builtins.elem (lib.getName p) [ "vscode" ];
+    config.allowUnfreePredicate = p: builtins.elem (lib.getName p) [ "vscode" "zoom" ];
   };
 
   # VS Code, the Microsoft build: Pylance, the Jupyter and remote extensions
@@ -65,6 +65,44 @@ let
     echo "code-win: no Windows VS Code launcher on PATH" >&2
     exit 1
   '';
+
+  # SpeedCrunch moved to GitHub and released 1.x there; nixpkgs still
+  # builds 0.12 from the old Bitbucket repository. 1.2 writes sessions in a
+  # new format (session-v1) that 0.12 can't read, so a session from a 1.2
+  # elsewhere needs this. Built against stable's Qt, the one the Plasma
+  # session runs, so it loads the session's platform theme. Drop this once
+  # nixpkgs has 1.2 or newer.
+  speedcrunch = pkgs.speedcrunch.overrideAttrs (old: {
+    version = "1.2.0";
+    src = pkgs.fetchFromGitHub {
+      owner = "heldercorreia";
+      repo = "speedcrunch";
+      rev = "v1.2.0";
+      hash = "sha256-Dc/qZaBjyAf15Pg57Nb5gDYTnfdi4hpJJCvDkKhbJhk=";
+    };
+    # 1.x builds from the top-level CMakeLists.txt, and with Qt 6 as it
+    # is: nixpkgs' Qt 6 patch is for 0.12.
+    sourceRoot = "source";
+    patches = [ ];
+    # Its CMake looks up xcb through pkg-config when Qt has xcb support.
+    nativeBuildInputs = old.nativeBuildInputs ++ [ pkgs.pkg-config ];
+    buildInputs = old.buildInputs ++ [ pkgs.libxcb ];
+  });
+
+  # KTimeTracker from the author's fork (export fixes and remembered export
+  # settings, see its ChangeLog.md), master branch, instead of KDE's 6.0.0.
+  # Built against stable's KDE Frameworks, the ones the Plasma session runs.
+  # The fork also needs KIconThemes and KCrash.
+  ktimetracker = pkgs.ktimetracker.overrideAttrs (old: {
+    version = "6.0.0-0fwf2";
+    src = pkgs.fetchFromGitHub {
+      owner = "FlyingWolFox";
+      repo = "ktimetracker";
+      rev = "51f405a0dfd364f78cdc5a355b441a8c80ae0240";
+      hash = "sha256-XKoxIxE+gNCwqk1/vEUmsi0i5lI4YXEO2eEB91PoNkE=";
+    };
+    buildInputs = old.buildInputs ++ (with pkgs.kdePackages; [ kiconthemes kcrash ]);
+  });
 in
 {
   home.packages = [
@@ -84,5 +122,18 @@ in
     # it on OpenJDK 21 (UnsupportedClassVersionError at start); drop the
     # override once nixpkgs moves it.
     (pkgsUnstable.dbeaver-bin.override { openjdk21 = pkgsUnstable.openjdk25; })
+
+    # Office suite, the Qt 6 build so Plasma gives it Breeze and KDE's file
+    # dialogs. Unstable: stable trails by one or two releases.
+    pkgsUnstable.libreoffice-qt
+    # Unstable: stable is still on GIMP 3.0.
+    pkgsUnstable.gimp3
+    pkgs.vlc
+    speedcrunch
+    # Batch file renamer, the KDE counterpart to Dolphin.
+    pkgs.krename
+    ktimetracker
+    # Zoom, unfree, from the import above.
+    unfree.zoom-us
   ];
 }
