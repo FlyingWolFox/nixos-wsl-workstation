@@ -6,14 +6,15 @@ The flow, after samm-git/aws-vpn-client's aws-connect.sh:
    reach the same server.
 2. Connect with user "N/A", password "ACS::35001". The server refuses with
    AUTH_FAILED,CRV1:R:<sid>:<user>:<sign-in URL>.
-3. Open the sign-in URL in Windows' Firefox, headless, with its own profile.
+3. Open the sign-in URL in Windows' Firefox, headless, with a fresh profile.
    Windows SSO satisfies Conditional Access there; a browser on Linux is
    refused (AADSTS53003). Entra posts the SAMLResponse to
    http://127.0.0.1:35001, which WSL's localhost forwarding carries to the
    listener here. A headless sign-in that doesn't finish is tried again
    (Windows' AWS VPN Client, while it runs, can take port 35001 on the
    Windows side). If none finishes, the URL is opened in the default Windows
-   browser, to finish by hand.
+   browser, to finish by hand. Without a network (the sign-in page doesn't
+   answer), nothing is opened: it starts over from step 2 once it is back.
 4. Exec the patched OpenVPN with password "CRV1::<sid>::<SAMLResponse>".
 
 The tunnel never re-authenticates (the profiles set reneg-sec 0): when it
@@ -51,6 +52,8 @@ POWERSHELL = "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"
 RUNDLL32 = "/mnt/c/Windows/System32/rundll32.exe"
 # Between headless attempts, for the Windows side to free port 35001.
 RETRY_PAUSE = 10
+# Before starting over when the sign-in page can't be reached.
+OFFLINE_PAUSE = 30
 # Profile options that the flow below replaces or that would prompt. Whole
 # option names only: `remote` must not catch `remote-cert-tls`.
 DROP = re.compile(
@@ -163,59 +166,172 @@ def wait_for_response(request_id, seconds):
     return got.get("response")
 
 
-def stop_headless_firefox(profile_marker):
-    """Stop every Firefox on the sign-in profile and wait until it is gone.
+# Lists the processes that hold a file open, through Windows' Restart
+# Manager (no admin rights needed for one's own processes).
+LOCK_HOLDERS_CS = r"""
+using System;
+using System.Runtime.InteropServices;
+public static class LockHolders {
+  // RM_UNIQUE_PROCESS: the PID and a FILETIME, as two DWORDs.
+  [StructLayout(LayoutKind.Sequential)]
+  struct UniqueProcess { public int Pid; public uint StartLow, StartHigh; }
+  [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+  struct ProcessInfo {
+    public UniqueProcess Process;
+    [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 256)] public string App;
+    [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 64)] public string Svc;
+    public int Type; public uint Status; public uint Session;
+    [MarshalAs(UnmanagedType.Bool)] public bool Restartable;
+  }
+  [DllImport("rstrtmgr.dll", CharSet = CharSet.Unicode)]
+  static extern int RmStartSession(out uint h, int flags, string key);
+  [DllImport("rstrtmgr.dll")]
+  static extern int RmEndSession(uint h);
+  [DllImport("rstrtmgr.dll", CharSet = CharSet.Unicode)]
+  static extern int RmRegisterResources(uint h, uint nFiles, string[] files,
+    uint nApps, IntPtr apps, uint nSvcs, string[] svcs);
+  [DllImport("rstrtmgr.dll")]
+  static extern int RmGetList(uint h, out uint needed, ref uint n,
+    [In, Out] ProcessInfo[] info, ref uint reasons);
+  public static int[] Of(string[] paths) {
+    uint h;
+    if (RmStartSession(out h, 0, Guid.NewGuid().ToString()) != 0)
+      return new int[0];
+    try {
+      if (RmRegisterResources(h, (uint)paths.Length, paths, 0, IntPtr.Zero, 0, null) != 0)
+        return new int[0];
+      uint needed = 0, n = 0, reasons = 0;
+      if (RmGetList(h, out needed, ref n, null, ref reasons) != 234 || needed == 0)
+        return new int[0];
+      var info = new ProcessInfo[needed];
+      n = needed;
+      if (RmGetList(h, out needed, ref n, info, ref reasons) != 0)
+        return new int[0];
+      var pids = new int[n];
+      for (int i = 0; i < n; i++) pids[i] = info[i].Process.Pid;
+      return pids;
+    } finally { RmEndSession(h); }
+  }
+}
+"""
 
-    Stop-Process returns before Windows has ended the process, and a Firefox
-    started meanwhile finds the profile still locked ("Firefox is already
-    running"). Windows processes also outlive WSL restarts and crashed
-    units, so a leftover can hold the profile until it is killed. Returns
-    how many were stopped (None if PowerShell didn't answer in time).
+
+def ps_quote(s):
+    return "'" + s.replace("'", "''") + "'"
+
+
+def stop_headless_firefox(profiles, profile_marker):
+    """Stop every sign-in Firefox, wait until it is gone, delete the profiles.
+
+    Two ways to find them. By the marker in the command line: the Firefox
+    this script started, and one showing a dialog before it took its
+    profile. And by the profiles' lock files: a Firefox that relaunches
+    itself carries the profile over in its environment, with an empty
+    command line, and keeps the profile locked, headless and invisible
+    (seen 2026-12-16). The lock check only looks under `profiles`, so it
+    never finds a Firefox on one of the user's own profiles.
+
+    Stop-Process returns before Windows has ended the process, so this
+    waits for each. Windows processes also outlive WSL restarts and crashed
+    units, which is why this runs before each launch too. Then every
+    profile under `profiles` is deleted; only one sign-in runs at a time.
+    Returns how many were stopped (None if PowerShell didn't answer in
+    time).
     """
     script = (
-        "$p = @(Get-CimInstance Win32_Process -Filter \"Name='firefox.exe'\" | "
-        f"Where-Object {{ $_.CommandLine -like '*{profile_marker}*' }}); "
-        "$p | ForEach-Object { Stop-Process -Id $_.ProcessId -Force "
-        "-ErrorAction SilentlyContinue }; "
-        "$p | ForEach-Object { Wait-Process -Id $_.ProcessId -Timeout 20 "
-        "-ErrorAction SilentlyContinue }; "
-        "$p.Count"
+        "$ErrorActionPreference = 'SilentlyContinue'\n"
+        f"Add-Type -TypeDefinition @'\n{LOCK_HOLDERS_CS}\n'@\n"
+        f"$base = {ps_quote(profiles)}\n"
+        "function Held {\n"
+        "  $locks = @(Get-ChildItem -LiteralPath $base -Directory | "
+        "ForEach-Object { Join-Path $_.FullName 'parent.lock' } | "
+        "Where-Object { Test-Path -LiteralPath $_ })\n"
+        "  if ($locks.Count -eq 0) { return @() }\n"
+        "  @([LockHolders]::Of([string[]]$locks) | Where-Object { "
+        "(Get-Process -Id $_).ProcessName -eq 'firefox' })\n"
+        "}\n"
+        "$ids = @(Get-CimInstance Win32_Process -Filter \"Name='firefox.exe'\" "
+        f"| Where-Object {{ $_.CommandLine -like {ps_quote('*' + profile_marker + '*')} }} "
+        "| ForEach-Object { $_.ProcessId })\n"
+        "$ids = @($ids + (Held) | Sort-Object -Unique)\n"
+        "$ids | ForEach-Object { Stop-Process -Id $_ -Force }\n"
+        "$ids | ForEach-Object { Wait-Process -Id $_ -Timeout 20 }\n"
+        "Get-ChildItem -LiteralPath $base -Directory | "
+        "Remove-Item -Recurse -Force\n"
+        "\"$($ids.Count) $(@(Held).Count)\"\n"
     )
+    encoded = base64.b64encode(script.encode("utf-16-le")).decode()
     try:
         out = subprocess.run(
-            [POWERSHELL, "-NoProfile", "-NonInteractive", "-Command", script],
+            [POWERSHELL, "-NoProfile", "-NonInteractive",
+             "-EncodedCommand", encoded],
             cwd=WIN_DIR, capture_output=True, text=True, timeout=60,
             check=False,
-        ).stdout.strip()
+        ).stdout.strip().splitlines()
     except subprocess.TimeoutExpired:
         log("stopping the sign-in Firefox took over 60 s; going on")
         return None
-    return int(out) if out.isdigit() else 0
+    # The last line is the summary: "<stopped> <still holding>".
+    out = out[-1].split() if out else []
+    if len(out) != 2 or not all(x.isdigit() for x in out):
+        log("couldn't check for a sign-in Firefox; going on")
+        return 0
+    stopped, held = int(out[0]), int(out[1])
+    if held:
+        log(f"a sign-in profile is still held by {held} Firefox "
+            f"process(es) after stopping {stopped}")
+    return stopped
+
+
+def idp_reachable():
+    """Whether the sign-in page's server answers at all.
+
+    A headless sign-in without a network only times out, and the fallback
+    would leave a browser tab that can't load for every try.
+    """
+    host = urllib.parse.urlsplit(IDP_PREFIX).hostname
+    try:
+        socket.create_connection((host, 443), timeout=10).close()
+        return True
+    except OSError:
+        return False
+
+
+# sign_in's answer when the network went away: start over from the
+# challenge once it is back, without opening a browser.
+OFFLINE = object()
 
 
 def headless_sign_in(url, request_id, args):
-    if stop_headless_firefox(args.firefox_profile_marker):
+    if stop_headless_firefox(args.profiles_win, args.firefox_profile_marker):
         log("stopped a sign-in Firefox left over from an earlier run")
+    # A fresh profile each time; stop_headless_firefox deletes it.
+    name = f"run-{secrets.token_hex(4)}"
+    os.makedirs(os.path.join(args.firefox_profiles, name))
     subprocess.Popen(
         [FIREFOX, "--headless", "--no-remote", "--profile",
-         args.firefox_profile, url],
+         f"{args.profiles_win}\\{name}", url],
         cwd=WIN_DIR, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
     try:
         return wait_for_response(request_id, args.headless_timeout)
     finally:
-        stop_headless_firefox(args.firefox_profile_marker)
+        stop_headless_firefox(args.profiles_win, args.firefox_profile_marker)
 
 
 def sign_in(url, request_id, args):
     for attempt in range(1, args.headless_attempts + 1):
         if attempt > 1:
             time.sleep(RETRY_PAUSE)
+        if not idp_reachable():
+            return OFFLINE
         log(f"signing in with headless Windows Firefox "
             f"(attempt {attempt} of {args.headless_attempts})")
         response = headless_sign_in(url, request_id, args)
         if response:
             return response
+    if not idp_reachable():
+        return OFFLINE
     log("headless sign-in did not finish; opening it in the default "
         "Windows browser, to finish by hand")
     subprocess.Popen([RUNDLL32, "url.dll,FileProtocolHandler", url],
@@ -287,8 +403,9 @@ def main():
     p.add_argument("--openvpn", required=True)
     p.add_argument("--profile", required=True, help=".ovpn file")
     p.add_argument("--dev", required=True, help="tun device name")
-    p.add_argument("--firefox-profile", required=True,
-                   help="the Firefox profile directory, as a /mnt/c path")
+    p.add_argument("--firefox-profiles", required=True,
+                   help="where each sign-in gets a fresh Firefox profile, "
+                   "as a /mnt/c path")
     p.add_argument("--firefox-profile-marker", required=True,
                    help="text in that path that identifies its processes")
     p.add_argument("--headless-timeout", type=int, default=90)
@@ -301,9 +418,9 @@ def main():
 
     # Converted here: systemd would read the backslashes of a Windows path
     # in ExecStart as C escapes.
-    os.makedirs(args.firefox_profile, exist_ok=True)
-    args.firefox_profile = subprocess.run(
-        ["/sbin/wslpath", "-w", args.firefox_profile],
+    os.makedirs(args.firefox_profiles, exist_ok=True)
+    args.profiles_win = subprocess.run(
+        ["/sbin/wslpath", "-w", args.firefox_profiles],
         capture_output=True, text=True, check=True,
     ).stdout.strip()
 
@@ -314,19 +431,28 @@ def main():
     config = os.path.join(rundir, "profile.ovpn")
     write_private(config, profile)
 
-    sid, url, common = get_challenge(args, rundir, config, host, port, proto)
-    if not url.startswith(IDP_PREFIX):
-        fail(f"refusing a sign-in URL outside {IDP_PREFIX}")
-    request_id = saml_request_id(url)
-    if not request_id:
-        fail("can't read the SAML request ID from the sign-in URL")
-    # The lock covers only the sign-in, the part that needs port 35001.
-    lock = open(LOCK_FILE, "w")
-    fcntl.flock(lock, fcntl.LOCK_EX)
-    try:
-        response = sign_in(url, request_id, args)
-    finally:
-        lock.close()
+    while True:
+        sid, url, common = get_challenge(args, rundir, config, host, port,
+                                         proto)
+        if not url.startswith(IDP_PREFIX):
+            fail(f"refusing a sign-in URL outside {IDP_PREFIX}")
+        request_id = saml_request_id(url)
+        if not request_id:
+            fail("can't read the SAML request ID from the sign-in URL")
+        # The lock covers only the sign-in, the part that needs port 35001.
+        lock = open(LOCK_FILE, "w")
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            response = sign_in(url, request_id, args)
+        finally:
+            lock.close()
+        if response is not OFFLINE:
+            break
+        # The challenge's session doesn't wait; a new one is needed. Not an
+        # exit, so an outage doesn't use up systemd's start limit.
+        log(f"can't reach the sign-in page; starting over in "
+            f"{OFFLINE_PAUSE} s")
+        time.sleep(OFFLINE_PAUSE)
     if not response:
         fail("no SAML response in time")
 

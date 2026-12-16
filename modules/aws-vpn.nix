@@ -58,7 +58,7 @@ let
         "--openvpn" "${openvpnAws}/bin/openvpn"
         "--profile" "/var/lib/aws-vpn/${name}.ovpn"
         "--dev" p.dev
-        "--firefox-profile" cfg.firefoxProfile
+        "--firefox-profiles" cfg.firefoxProfiles
         "--firefox-profile-marker" "nixos-aws-vpn"
       ] ++ lib.optionals (cfg.socketMark != null) [ "--mark" cfg.socketMark ] ++ [
         "--"
@@ -107,14 +107,17 @@ in
       type = lib.types.str;
       description = "The Windows account whose Firefox signs in.";
     };
-    firefoxProfile = lib.mkOption {
+    firefoxProfiles = lib.mkOption {
       type = lib.types.str;
-      default = "/mnt/c/Users/${cfg.windowsUser}/AppData/Local/nixos-aws-vpn/firefox-profile";
-      defaultText = lib.literalExpression ''"/mnt/c/Users/''${windowsUser}/AppData/Local/nixos-aws-vpn/firefox-profile"'';
+      default = "/mnt/c/Users/${cfg.windowsUser}/AppData/Local/nixos-aws-vpn/firefox-profiles";
+      defaultText = lib.literalExpression ''"/mnt/c/Users/''${windowsUser}/AppData/Local/nixos-aws-vpn/firefox-profiles"'';
       description = ''
-        A Firefox profile of its own, so it never collides with one Firefox
-        has open (Firefox locks a profile while it runs). Created on first
-        use; it needs no sign-in state, since Windows SSO comes from policy.
+        Where each sign-in gets a fresh Firefox profile of its own, deleted
+        afterwards. Its own, so it never collides with a profile Firefox
+        has open; fresh, because a reused one ended up relaunching itself
+        at every start and dropping the sign-in URL. It needs no state:
+        Windows SSO comes from policy. Its path must contain
+        "nixos-aws-vpn", which identifies the sign-in Firefox processes.
       '';
     };
     autostart = lib.mkOption {
