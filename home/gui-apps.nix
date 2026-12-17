@@ -124,8 +124,12 @@ in
     (pkgsUnstable.dbeaver-bin.override { openjdk21 = pkgsUnstable.openjdk25; })
 
     # Office suite, the Qt 6 build so Plasma gives it Breeze and KDE's file
-    # dialogs. Unstable: stable trails by one or two releases.
-    pkgsUnstable.libreoffice-qt
+    # dialogs. Stable, though it trails by a release or two: Qt loads only
+    # plugins built for its own version (they use its private API), and
+    # unstable's LibreOffice, on a newer Qt than the session's, couldn't
+    # load the session's Breeze style or KDE platform theme, so it got
+    # Qt's own file dialog.
+    pkgs.libreoffice-qt6-fresh
     # Unstable: stable is still on GIMP 3.0.
     pkgsUnstable.gimp3
     pkgs.vlc
