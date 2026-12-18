@@ -13,7 +13,7 @@ let
   # flake's pkgsUnstable is the plain legacyPackages and refuses them.
   unfree = import inputs.nixpkgs-unstable {
     inherit (pkgs.stdenv.hostPlatform) system;
-    config.allowUnfreePredicate = p: builtins.elem (lib.getName p) [ "vscode" "zoom" ];
+    config.allowUnfreePredicate = p: builtins.elem (lib.getName p) [ "vscode" "zoom" "pureref" ];
   };
 
   # VS Code, the Microsoft build: Pylance, the Jupyter and remote extensions
@@ -103,6 +103,87 @@ let
     };
     buildInputs = old.buildInputs ++ (with pkgs.kdePackages; [ kiconthemes kcrash ]);
   });
+
+  # JDownloader 2 isn't in nixpkgs. It's a Java program that updates
+  # itself in place, so it lives in a writable folder, ~/.local/share/
+  # jdownloader: an install copied there, or JDownloader.jar from
+  # jdownloader.org. This only runs it, on nixpkgs' Java 25, the version its own installers bundle.
+  # The menu entry's icon "jdownloader" comes from the user's icon theme
+  # folder (~/.local/share/icons), copied from the install's themes/.
+  jdownloader =
+    let
+      run = pkgs.writeShellScriptBin "jdownloader" ''
+        dir="''${XDG_DATA_HOME:-$HOME/.local/share}/jdownloader"
+        if [ ! -f "$dir/JDownloader.jar" ]; then
+          echo "jdownloader: no JDownloader.jar in $dir; copy an install there," \
+            "or JDownloader.jar from jdownloader.org" >&2
+          exit 1
+        fi
+        cd "$dir"
+        exec ${pkgs.openjdk25}/bin/java -jar JDownloader.jar "$@"
+      '';
+      desktop = pkgs.makeDesktopItem {
+        name = "jdownloader";
+        desktopName = "JDownloader 2";
+        comment = "Download manager";
+        exec = "jdownloader";
+        icon = "jdownloader";
+        categories = [ "Network" "FileTransfer" ];
+      };
+    in
+    pkgs.symlinkJoin {
+      name = "jdownloader";
+      paths = [ run desktop ];
+    };
+
+  # PureRef, unfree, from the import above. Not nixpkgs' package as is:
+  # pureref.com serves only its newest release, whatever version the URL
+  # asks for, so nixpkgs' pinned hash breaks at every release (2.1.3 broke
+  # with 2.1.4). When the build fails with a hash mismatch, bump version
+  # and hash here. Otherwise as nixpkgs does it: the AppImage bundles its
+  # own Qt, so it doesn't depend on the session's Qt version.
+  pureref =
+    let
+      inherit (unfree) appimageTools;
+      pname = "pureref";
+      version = "2.1.4";
+      src =
+        pkgs.runCommand "PureRef-${version}.AppImage"
+          {
+            nativeBuildInputs = [ pkgs.curl pkgs.gnugrep pkgs.cacert ];
+            outputHash = "sha256-7HhONcMLT7/Ntn+cG3jyYsIlvp4dRP8YvlvMRNLX+ZU=";
+            outputHashMode = "flat";
+          }
+          # The site answers curl's default user agent with an empty page.
+          ''
+            ua="nix fetcher (home-manager package build)"
+            key="$(curl -s -A "$ua" https://www.pureref.com/download.php \
+              | grep '%3D%3D' | cut -d '"' -f2)"
+            curl -sL -A "$ua" --output $out \
+              "https://www.pureref.com/files/build.php?build=LINUX64.Appimage&version=${version}&downloadKey=$key"
+          '';
+      archive = appimageTools.extract { inherit pname version src; };
+    in
+    appimageTools.wrapType2 {
+      inherit pname version src;
+      nativeBuildInputs = [ pkgs.makeWrapper ];
+      extraInstallCommands = ''
+        mv $out/bin/pureref $out/bin/PureRef
+        ln -s $out/bin/PureRef $out/bin/pureref
+        cp -r ${archive}/usr/share $out
+        wrapProgram $out/bin/PureRef \
+          --set QT_QPA_PLATFORM xcb \
+          --unset QT_STYLE_OVERRIDE \
+          --set FONTCONFIG_FILE /etc/fonts/fonts.conf
+      '';
+      meta = {
+        description = "Reference image viewer";
+        homepage = "https://www.pureref.com";
+        license = lib.licenses.unfree;
+        mainProgram = "pureref";
+        platforms = [ "x86_64-linux" ];
+      };
+    };
 in
 {
   home.packages = [
@@ -137,6 +218,10 @@ in
     # Batch file renamer, the KDE counterpart to Dolphin.
     pkgs.krename
     ktimetracker
+    # Drop-down terminal (F12), KDE's.
+    pkgs.kdePackages.yakuake
+    pureref
+    jdownloader
     # Zoom, unfree, from the import above.
     unfree.zoom-us
   ];
