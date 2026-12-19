@@ -12,7 +12,10 @@
 // Alt+Tab, Alt+Esc, Alt+F4, Ctrl+Esc. Meta+Shift+Down minimizes the Plasma
 // window (Meta+Down goes to Plasma now). Also brings the window to the front
 // once when it appears (msrdc started from WSL cannot take the focus itself).
-// Exits when the window is gone for good, or when a newer helper takes over.
+// Exits when the msrdc process showing the window exits, or when a newer
+// helper takes over. Not when the window goes away: after sleep msrdc shows a
+// "disconnected" dialog in its place, and its Reconnect brings the window back
+// in the same process.
 // Log: %TEMP%\plasma-keys.log.
 #define WIN32_LEAN_AND_MEAN
 #include <winsock2.h>
@@ -274,10 +277,16 @@ static DWORD WINAPI sender(LPVOID unused)
             if (g_socket == INVALID_SOCKET && !connectKrdp())
                 continue; // dropped; krdp not reachable
             unsigned char b[4] = { rec & 0xff, (rec >> 8) & 0xff, (rec >> 16) & 0xff, (rec >> 24) & 0xff };
-            if (send(g_socket, (const char *)b, 4, 0) != 4) {
+            // A connection krdp dropped (e.g. across sleep) fails on the next
+            // send: reconnect and send this record again, once.
+            for (int attempt = 0; attempt < 2; attempt++) {
+                if (send(g_socket, (const char *)b, 4, 0) == 4)
+                    break;
                 logmsg("send failed (%d), reconnecting", WSAGetLastError());
                 closesocket(g_socket);
                 g_socket = INVALID_SOCKET;
+                if (attempt == 1 || !connectKrdp())
+                    break;
             }
         }
     }
@@ -355,15 +364,24 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show)
 
     // Message loop (the hook needs it); a timer watches the window, the quit
     // event hands over to a newer helper. Waits up to 10 minutes for the
-    // first window (msrdc may sit on a security prompt), 10 s once it is gone.
+    // first window (msrdc may sit on a security prompt); after that the
+    // helper lives as long as the msrdc process that showed it.
     SetTimer(NULL, 0, 500, NULL);
-    BOOL seen = FALSE;
-    DWORD lastSeen = GetTickCount();
+    BOOL seen = FALSE, visible = FALSE;
+    DWORD started = GetTickCount(), lastSeen = started;
+    HANDLE msrdc = NULL; // the process showing the Plasma window
+    DWORD msrdcPid = 0;
     MSG msg;
     BOOL done = FALSE;
     while (!done) {
-        if (MsgWaitForMultipleObjects(1, &quit, FALSE, INFINITE, QS_ALLINPUT) == WAIT_OBJECT_0) {
+        HANDLE waits[2] = { quit, msrdc };
+        DWORD r = MsgWaitForMultipleObjects(msrdc ? 2 : 1, waits, FALSE, INFINITE, QS_ALLINPUT);
+        if (r == WAIT_OBJECT_0) {
             logmsg("a newer helper took over, exiting");
+            break;
+        }
+        if (msrdc && r == WAIT_OBJECT_0 + 1) {
+            logmsg("msrdc (pid %lu) exited, exiting", msrdcPid);
             break;
         }
         // Drain the queue: the wait only reports messages that are new.
@@ -376,19 +394,39 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show)
                 HWND found = NULL;
                 EnumWindows(findPlasma, (LPARAM)&found);
                 if (found) {
-                    if (!seen) {
-                        logmsg("Plasma window found");
-                        bringToFront(found);
+                    DWORD pid = 0;
+                    GetWindowThreadProcessId(found, &pid);
+                    if (pid != msrdcPid) {
+                        if (msrdc)
+                            CloseHandle(msrdc);
+                        msrdc = OpenProcess(SYNCHRONIZE, FALSE, pid);
+                        msrdcPid = pid;
+                        if (!msrdc)
+                            logmsg("OpenProcess(msrdc %lu) failed: %lu; exiting 10 s after the window goes", pid, GetLastError());
                     }
-                    seen = TRUE;
+                    if (!seen) {
+                        logmsg("Plasma window found (msrdc pid %lu)", pid);
+                        bringToFront(found);
+                    } else if (!visible) {
+                        logmsg("Plasma window back");
+                    }
+                    seen = visible = TRUE;
                     lastSeen = GetTickCount();
-                } else if (GetTickCount() - lastSeen > (seen ? 10000 : 600000)) {
-                    logmsg("no Plasma window, exiting");
-                    done = TRUE;
+                } else {
+                    if (visible)
+                        logmsg("Plasma window gone, waiting for msrdc");
+                    visible = FALSE;
+                    if (!seen ? GetTickCount() - started > 600000
+                              : !msrdc && GetTickCount() - lastSeen > 10000) {
+                        logmsg("no Plasma window, exiting");
+                        done = TRUE;
+                    }
                 }
             }
         }
     }
+    if (msrdc)
+        CloseHandle(msrdc);
     UnhookWindowsHookEx(g_hook);
     if (g_mouseHook)
         UnhookWindowsHookEx(g_mouseHook);
