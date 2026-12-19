@@ -1,0 +1,14 @@
+[
+  {
+    "namespace": "trayWindows",
+    "description": "Hide Thunderbird's main windows to the tray and show them again.",
+    "functions": [
+      { "name": "install", "type": "function", "async": true, "parameters": [],
+        "description": "From now on, closing the last visible main window hides it instead." },
+      { "name": "hide", "type": "function", "async": true, "parameters": [] },
+      { "name": "show", "type": "function", "async": true, "parameters": [] },
+      { "name": "toggle", "type": "function", "async": true, "parameters": [],
+        "description": "Hide if a main window has the focus, else show. Resolves to \"hidden\" or \"shown\"." }
+    ]
+  }
+]

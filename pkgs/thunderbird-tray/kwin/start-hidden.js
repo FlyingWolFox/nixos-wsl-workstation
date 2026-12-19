@@ -1,7 +1,11 @@
-// Loaded by thunderbird-tray for the first seconds after it starts
-// Thunderbird: the first window goes to the tray and stays there, through
-// Thunderbird's own raise on startup (it asks for attention).
+// Loaded by thunderbird-tray when it starts Thunderbird in the tray, until
+// the add-on hides the window natively: the first window is kept out of
+// sight (minimized, and out of the taskbar, task switcher and pager),
+// through Thunderbird's own raise on startup (it asks for attention).
 function keepHidden(w) {
+  w.skipTaskbar = true;
+  w.skipSwitcher = true;
+  w.skipPager = true;
   w.minimized = true;
   w.demandsAttention = false;
 }

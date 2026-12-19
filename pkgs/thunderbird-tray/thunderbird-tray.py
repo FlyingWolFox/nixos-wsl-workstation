@@ -1,12 +1,15 @@
 """A tray icon for Thunderbird on KDE Plasma (Wayland), like Thunderbird's
 own on Windows: Thunderbird starts in the tray, a click shows or hides it,
-minimizing sends it to the tray, and a red dot marks new mail.
+closing the main window sends it to the tray, and a red dot marks new mail.
 
 Thunderbird's Linux tray icon (162) only shows the unread count and offers
-Quit; on Wayland only the compositor can hide a window, so the hiding is
-done by KWin scripts (kwin/*.js). The new-mail count comes from the
-thunderbird-tray@local add-on through the native-messaging host (host.py)
-and a local socket.
+Quit. The thunderbird-tray@local add-on does the rest inside Thunderbird:
+its Experiment API (addon/implementation.js) hides the main window natively
+on close and on the icon's command, and it reports the new-mail count. It
+talks to this icon through its native-messaging host (host.py) and a local
+socket. KWin scripts (kwin/*.js) keep the window out of sight while
+Thunderbird starts, before the add-on runs, focus it when it comes back,
+and stand in while the add-on isn't connected.
 
 Usage: thunderbird-tray [--show] [Thunderbird arguments...]. Without
 --show (autostart), Thunderbird starts in the tray. With --show (the menu
@@ -47,8 +50,9 @@ SOCKET = os.environ.get("THUNDERBIRD_TRAY_SOCKET") or str(
 )
 # Names of the KWin scripts, per window class so a test doesn't clash.
 PREFIX = f"thunderbird-tray-{CLASS}"
-# How long the first window is held in the tray after starting Thunderbird.
-START_HIDDEN_MS = 20000
+# How long KWin holds the first window out of sight after starting
+# Thunderbird, at most: the add-on takes over as soon as it connects.
+START_HIDDEN_MS = 60000
 
 
 class KWin:
@@ -114,6 +118,8 @@ class Tray:
         self.new = 0
         self.started = 0
         self.host = None
+        # Started in the tray: the add-on hides the window once it connects.
+        self.hide_on_connect = False
         # Whether Thunderbird runs. Event-driven, no polling: its
         # native-messaging host connects when it starts and disconnects
         # when it quits (Thunderbird stops its hosts on exit).
@@ -147,7 +153,6 @@ class Tray:
             print(f"thunderbird-tray: can't listen on {SOCKET}", file=sys.stderr)
         self.server.newConnection.connect(self.on_connection)
 
-        self.kwin.load("watch.js", f"{PREFIX}-watch")
         app.aboutToQuit.connect(self.on_quit)
 
     def request(self, show, args):
@@ -157,12 +162,14 @@ class Tray:
                 name = f"{PREFIX}-start-hidden"
                 if self.kwin.load("start-hidden.js", name):
                     QTimer.singleShot(START_HIDDEN_MS, lambda: self.kwin.unload(name))
+                self.hide_on_connect = True
             self.start(*args)
             return
         if args:
             self.start(*args)
         if show:
-            self.kwin.once("show.js")
+            if not self.command("show"):
+                self.kwin.once("show.js")
 
     @staticmethod
     def with_dot(icon):
@@ -209,11 +216,19 @@ class Tray:
             except FileNotFoundError:
                 continue
 
+    def command(self, cmd):
+        """Send a command to the add-on; False if it isn't connected."""
+        if self.host is None:
+            return False
+        self.host.write((json.dumps({"cmd": cmd}) + "\n").encode())
+        self.host.flush()
+        return True
+
     def toggle(self):
-        if thunderbird_running():
-            self.kwin.once("toggle.js")
-        else:
+        if not thunderbird_running():
             self.start()
+        elif not self.command("toggle"):
+            self.kwin.once("toggle.js")
 
     def on_activated(self, reason):
         if reason == QSystemTrayIcon.ActivationReason.Trigger:
@@ -234,13 +249,26 @@ class Tray:
             if not isinstance(message, dict):
                 continue
             if "new" in message:
-                # From the native-messaging host.
+                # From the add-on, through its native-messaging host.
                 self.host = conn
                 self.running = True
                 self.new = int(message["new"] or 0)
                 if DEBUG:
                     print(f"thunderbird-tray: {self.new} new", file=sys.stderr, flush=True)
                 self.update()
+                if self.hide_on_connect:
+                    # Started in the tray: from KWin's hold to a native hide.
+                    self.hide_on_connect = False
+                    self.command("hide")
+                    QTimer.singleShot(
+                        1000, lambda: self.kwin.unload(f"{PREFIX}-start-hidden")
+                    )
+            elif "reply" in message:
+                if DEBUG:
+                    print(f"thunderbird-tray: {message}", file=sys.stderr, flush=True)
+                if message.get("result") in ("shown", "show"):
+                    # Undo any KWin hold and give the window the focus.
+                    self.kwin.once("show.js")
             elif "request" in message:
                 # From another thunderbird-tray (the menu entry).
                 request = message["request"]
@@ -262,7 +290,9 @@ class Tray:
             self.update()
 
     def on_quit(self):
-        self.kwin.unload(f"{PREFIX}-watch")
+        # Leave nothing hidden: without the icon there's no way back.
+        if self.command("show"):
+            self.host.waitForBytesWritten(1000)
         self.kwin.unload(f"{PREFIX}-start-hidden")
         # Not once(): its timer wouldn't fire, the event loop is ending.
         name = f"{PREFIX}-release"

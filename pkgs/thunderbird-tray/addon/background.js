@@ -1,17 +1,31 @@
-// Sends the number of new messages (Thunderbird's "new" flag, which the
-// new-mail alert uses; not unread) to the thunderbird-tray native host,
-// which passes it to the tray icon. Recounted on every folder change, a
-// moment after the last one.
+// Talks to the thunderbird-tray icon through its native-messaging host:
+// - sends the number of new messages (Thunderbird's "new" flag, which the
+//   new-mail alert uses; not unread), recounted a moment after any folder
+//   change;
+// - carries out the icon's commands (toggle, show, hide) on the main
+//   windows, and replies with what it did.
 let port = null;
 let timer = null;
 
 function connect() {
   port = messenger.runtime.connectNative("thunderbird_tray");
+  port.onMessage.addListener(onCommand);
   port.onDisconnect.addListener(() => {
     port = null;
     setTimeout(connect, 30000);
   });
   recount();
+}
+
+async function onCommand(message) {
+  const cmd = message && message.cmd;
+  if (!["toggle", "show", "hide"].includes(cmd)) {
+    return;
+  }
+  const result = await messenger.trayWindows[cmd]();
+  if (port) {
+    port.postMessage({ reply: cmd, result: result || cmd });
+  }
 }
 
 async function recount() {
@@ -36,4 +50,4 @@ function schedule() {
 
 // New mail changes a folder's newMessageCount, which fires this too.
 messenger.folders.onFolderInfoChanged.addListener(schedule);
-connect();
+messenger.trayWindows.install().then(connect);

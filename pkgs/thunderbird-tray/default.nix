@@ -57,7 +57,7 @@ stdenvNoCC.mkDerivation {
     sed -i "1i #!${python3}/bin/python3" $out/bin/thunderbird-tray-host
     install -m 644 kwin/*.js $share/kwin/
 
-    (cd addon && zip -q -X -r $share/thunderbird-tray@local.xpi manifest.json background.js)
+    (cd addon && zip -q -X -r $share/thunderbird-tray@local.xpi manifest.json schema.json implementation.js background.js)
 
     cat > $out/lib/mozilla/native-messaging-hosts/thunderbird_tray.json <<JSON
     {

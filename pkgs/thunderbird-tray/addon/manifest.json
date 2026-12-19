@@ -1,11 +1,21 @@
 {
   "manifest_version": 2,
   "name": "Tray icon bridge",
-  "description": "Tells the thunderbird-tray icon how many new messages there are.",
-  "version": "1.0",
+  "description": "Works with the thunderbird-tray icon: reports new mail, and closing the main window sends it to the tray.",
+  "version": "2.0",
   "browser_specific_settings": {
     "gecko": { "id": "thunderbird-tray@local", "strict_min_version": "128.0" }
   },
   "permissions": ["accountsRead", "nativeMessaging"],
-  "background": { "scripts": ["background.js"] }
+  "background": { "scripts": ["background.js"] },
+  "experiment_apis": {
+    "trayWindows": {
+      "schema": "schema.json",
+      "parent": {
+        "scopes": ["addon_parent"],
+        "paths": [["trayWindows"]],
+        "script": "implementation.js"
+      }
+    }
+  }
 }
