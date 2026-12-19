@@ -416,6 +416,9 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show)
                     if (visible)
                         logmsg("Plasma window gone, waiting for msrdc");
                     visible = FALSE;
+                    // The helper may outlive this window now: don't let a
+                    // reused handle pass isPlasmaWindow's shortcut.
+                    g_plasma = NULL;
                     if (!seen ? GetTickCount() - started > 600000
                               : !msrdc && GetTickCount() - lastSeen > 10000) {
                         logmsg("no Plasma window, exiting");
