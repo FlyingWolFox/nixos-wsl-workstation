@@ -184,6 +184,28 @@ let
         platforms = [ "x86_64-linux" ];
       };
     };
+
+  # Thunderbird with a tray icon like its own on Windows (start in the tray,
+  # click to show or hide, minimize to the tray, a dot for new mail):
+  # pkgs/thunderbird-tray. Its add-on is force-installed by policy and its
+  # native-messaging host goes in the wrapper. The icon itself is built on
+  # stable's Qt, the session's; start it instead of Thunderbird (autostart).
+  thunderbird-tray = pkgs.callPackage ../pkgs/thunderbird-tray { };
+  # The menu entry starts it through the tray icon too (--show: start, or
+  # bring forward), from Thunderbird's own entry so the rest stays in sync.
+  # In ~/.local/share/applications, which comes before the package's copy.
+  thunderbirdMenuEntry = pkgs.runCommand "thunderbird.desktop" { } ''
+    sed -E 's#^Exec=thunderbird --name thunderbird (%U)$#Exec=thunderbird-tray --show \1#' \
+      ${thunderbird}/share/applications/thunderbird.desktop > $out
+    grep -q '^Exec=thunderbird-tray --show' $out
+  '';
+  thunderbird = pkgsUnstable.wrapThunderbird pkgsUnstable.thunderbird-unwrapped {
+    nativeMessagingHosts = [ thunderbird-tray ];
+    extraPolicies.ExtensionSettings."thunderbird-tray@local" = {
+      installation_mode = "force_installed";
+      install_url = "file://${thunderbird-tray}/share/thunderbird-tray/thunderbird-tray@local.xpi";
+    };
+  };
 in
 {
   home.packages = [
@@ -222,7 +244,14 @@ in
     pkgs.kdePackages.yakuake
     pureref
     jdownloader
+    # Mail. Unstable, which gets Thunderbird's releases first: a profile
+    # copied from a current Thunderbird elsewhere opens only in the same or
+    # a newer version. A GTK app, so a newer Qt is no concern.
+    thunderbird
+    thunderbird-tray
     # Zoom, unfree, from the import above.
     unfree.zoom-us
   ];
+
+  xdg.dataFile."applications/thunderbird.desktop".source = thunderbirdMenuEntry;
 }
