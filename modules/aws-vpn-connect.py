@@ -308,7 +308,7 @@ def headless_sign_in(url, request_id, args):
     # A fresh profile each time; stop_headless_firefox deletes it.
     name = f"run-{secrets.token_hex(4)}"
     os.makedirs(os.path.join(args.firefox_profiles, name))
-    subprocess.Popen(
+    firefox = subprocess.Popen(
         [FIREFOX, "--headless", "--no-remote", "--profile",
          f"{args.profiles_win}\\{name}", url],
         cwd=WIN_DIR, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -317,6 +317,12 @@ def headless_sign_in(url, request_id, args):
         return wait_for_response(request_id, args.headless_timeout)
     finally:
         stop_headless_firefox(args.profiles_win, args.firefox_profile_marker)
+        # Reap the interop process, which ends with the Windows one; left
+        # alone, it stays a zombie under the OpenVPN this script becomes.
+        try:
+            firefox.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            log("the sign-in Firefox's interop process didn't end")
 
 
 def sign_in(url, request_id, args):
