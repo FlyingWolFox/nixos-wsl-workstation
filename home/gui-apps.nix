@@ -14,7 +14,7 @@ let
   unfree = import inputs.nixpkgs-unstable {
     inherit (pkgs.stdenv.hostPlatform) system;
     config.allowUnfreePredicate = p: builtins.elem (lib.getName p) [
-      "vscode" "zoom" "pureref" "obsidian" "android-studio"
+      "vscode" "zoom" "pureref" "obsidian" "android-studio" "slack"
     ];
   };
 
@@ -298,6 +298,16 @@ in
     # same version). Vaults are plain folders; see services.syncthing.
     unfree.obsidian
     android-studio
+    # Slack. Unfree; unstable, which follows its releases. Nothing local to
+    # migrate: a workspace lives on Slack's servers. Its "Sign in" goes
+    # through the default browser, which hands a slack://…/magic-login/…
+    # link back. Where the workspace signs in through an identity provider
+    # that this machine can't reach, a browser here that already has a
+    # Slack web session (a profile moved from another machine) skips the
+    # provider. A link carried over from a browser on another machine
+    # doesn't work: Slack asks for an emailed code, and the app closes that
+    # form within a second (4.53.287).
+    unfree.slack
     # Gradle for projects without a wrapper; projects with one (gradlew)
     # download their own version.
     pkgs.gradle
