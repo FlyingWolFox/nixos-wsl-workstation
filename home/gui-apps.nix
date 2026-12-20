@@ -13,7 +13,49 @@ let
   # flake's pkgsUnstable is the plain legacyPackages and refuses them.
   unfree = import inputs.nixpkgs-unstable {
     inherit (pkgs.stdenv.hostPlatform) system;
-    config.allowUnfreePredicate = p: builtins.elem (lib.getName p) [ "vscode" "zoom" "pureref" "obsidian" ];
+    config.allowUnfreePredicate = p: builtins.elem (lib.getName p) [
+      "vscode" "zoom" "pureref" "obsidian" "android-studio"
+    ];
+  };
+
+  # Android Studio, unfree, from the import above. Unstable: stable trails
+  # by a year, and the IDE settings copied from a current Studio elsewhere
+  # (~/.config/Google/AndroidStudio<version>) open only in the same
+  # version. The SDK, emulator and AVDs are Studio's own, installed by its
+  # setup wizard in ~/Android/Sdk; nixpkgs' FHS env runs their prebuilt
+  # binaries.
+  #
+  # The wrapper starts it in a clean environment. Apps started by a global
+  # shortcut in the Plasma session inherit KWin's GPU environment
+  # (modules/plasma-rdp.nix: mesaGpuEnv, gpu-run), and so does everything
+  # started from them. The emulator passes guest Vulkan through to the
+  # host, and with /run/opengl-driver/lib on LD_LIBRARY_PATH the system's
+  # dzn ICD loads; stencil writes on it can remove the device. Studio's own
+  # wrapper adds the libraries it needs.
+  #
+  # ANDROID_EMULATOR_WAIT_TIME_BEFORE_KILL: on close the emulator waits 20 s
+  # for qemu and then kills it. The first quick-boot snapshot of an AVD
+  # with several GB of RAM takes longer to write (17 s for 6 GB, plus the
+  # shutdown), so it was cut off with no error, and every later start
+  # fell back to a cold boot. The emulator reads this from its
+  # environment only, and inherits it from Studio.
+  androidStudioBase = unfree.androidStudioPackages.stable;
+  android-studio = pkgs.symlinkJoin {
+    name = "android-studio-${androidStudioBase.version}";
+    paths = [ androidStudioBase ];
+    nativeBuildInputs = [ pkgs.makeWrapper ];
+    postBuild = ''
+      rm "$out/bin/android-studio"
+      makeWrapper ${androidStudioBase}/bin/android-studio "$out/bin/android-studio" \
+        ${lib.concatMapStringsSep " " (v: "--unset ${v}") [
+          "LD_LIBRARY_PATH" "GALLIUM_DRIVER" "GALLIUM_THREAD"
+          "D3D12_STENCIL_CLEAR_ELIDE" "D3D12_STENCIL_GUARD"
+          "__EGL_VENDOR_LIBRARY_FILENAMES" "GBM_BACKENDS_PATH"
+          "MESA_EXTENSION_OVERRIDE" "VK_DRIVER_FILES"
+        ]} \
+        --set ANDROID_EMULATOR_WAIT_TIME_BEFORE_KILL 180
+    '';
+    meta.mainProgram = "android-studio";
   };
 
   # VS Code, the Microsoft build: Pylance, the Jupyter and remote extensions
@@ -255,7 +297,18 @@ in
     # updates itself on other systems, and a vault's settings may need the
     # same version). Vaults are plain folders; see services.syncthing.
     unfree.obsidian
+    android-studio
+    # Gradle for projects without a wrapper; projects with one (gradlew)
+    # download their own version.
+    pkgs.gradle
   ];
+
+  # The Android SDK that Studio installs, for builds and adb from a
+  # shell. adb comes from the SDK, not nixpkgs' android-tools: Studio and
+  # the emulator use the SDK's adb, and two adb versions kill each other's
+  # server on port 5037.
+  home.sessionVariables.ANDROID_HOME = "$HOME/Android/Sdk";
+  home.sessionPath = [ "$HOME/Android/Sdk/platform-tools" ];
 
   # Syncthing as a user service, its config mutable in
   # ~/.local/state/syncthing like on any desktop: devices and folders are
