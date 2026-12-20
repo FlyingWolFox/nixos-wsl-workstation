@@ -39,12 +39,28 @@
 
   home.packages = [
     # The Windows 1Password CLI, minus the \r it adds to each line, so
-    # $(op read ...) values have no trailing carriage return.
+    # $(op read ...) values have no trailing carriage return. Found through
+    # winget's link folder rather than the Windows PATH, which SSH sessions
+    # don't have. It talks to the Windows 1Password app (whose unlock may
+    # need an SSO sign-in that only Windows can do).
     (pkgs.writeShellApplication {
       name = "op";
       runtimeInputs = [ pkgs.coreutils ];
-      text = ''op.exe "$@" | tr -d '\r' '';
+      text = ''
+        op=op.exe
+        for f in /mnt/c/Users/*/AppData/Local/Microsoft/WinGet/Links/op.exe; do
+          if [ -e "$f" ]; then op=$f; break; fi
+        done
+        "$op" "$@" | tr -d '\r'
+      '';
     })
+    # The Windows Azure CLI by its full path, for SSH sessions too. Not a
+    # Linux az: its Entra tokens are refreshed from the device that runs it,
+    # and Conditional Access may admit only Windows devices. Its bash
+    # launcher already prints LF line endings (AZ_LAUNCHER=bash).
+    (pkgs.writeShellScriptBin "az" ''
+      exec "/mnt/c/Program Files/Microsoft SDKs/Azure/CLI2/wbin/az" "$@"
+    '')
   ];
 
   programs.fish = {
