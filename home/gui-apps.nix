@@ -13,7 +13,7 @@ let
   # flake's pkgsUnstable is the plain legacyPackages and refuses them.
   unfree = import inputs.nixpkgs-unstable {
     inherit (pkgs.stdenv.hostPlatform) system;
-    config.allowUnfreePredicate = p: builtins.elem (lib.getName p) [ "vscode" "zoom" "pureref" ];
+    config.allowUnfreePredicate = p: builtins.elem (lib.getName p) [ "vscode" "zoom" "pureref" "obsidian" ];
   };
 
   # VS Code, the Microsoft build: Pylance, the Jupyter and remote extensions
@@ -251,7 +251,18 @@ in
     thunderbird-tray
     # Zoom, unfree, from the import above.
     unfree.zoom-us
+    # Notes. Unfree; unstable, which follows Obsidian's releases (it
+    # updates itself on other systems, and a vault's settings may need the
+    # same version). Vaults are plain folders; see services.syncthing.
+    unfree.obsidian
   ];
+
+  # Syncthing as a user service, its config mutable in
+  # ~/.local/state/syncthing like on any desktop: devices and folders are
+  # set up in its GUI (http://127.0.0.1:8384), not here. Put an existing
+  # identity's cert.pem and key.pem there before the first start to keep
+  # its device ID.
+  services.syncthing.enable = true;
 
   xdg.dataFile."applications/thunderbird.desktop".source = thunderbirdMenuEntry;
 }
