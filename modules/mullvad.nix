@@ -174,13 +174,22 @@ in
         # A stopped daemon doesn't reset DNS (after a crash it never runs
         # the reset): give dnsmasq its normal upstream back.
         serviceConfig.ExecStopPost = "${pkgs.writeShellScript "mullvad-dns-reset" resetUpstream}";
-        # What Mullvad's own packages run before restarting the daemon: it
-        # saves the target state (connected or not) and blocks until the next
-        # daemon takes over. Without it a restart (a switch that changes this
-        # unit) came back disconnected, silently. Side effect: after a plain
-        # `systemctl stop` the block stays until the daemon starts again or
-        # `mullvad-setup reset-firewall`.
-        serviceConfig.ExecStop = "${mullvad}/bin/mullvad-setup prepare-restart";
+        # Restarts keep the connection state. Without this a restart (a
+        # switch that changes this unit) came back disconnected, silently.
+        # `mullvad-setup prepare-restart` is what Mullvad's own packages run
+        # before restarting the daemon: it saves the target state and blocks
+        # until the next daemon takes over. Only for a restart job, though:
+        # after a plain stop (or this module's removal) the block would stay
+        # with no daemon to lift it. stopIfChanged = false makes a switch
+        # restart the unit instead of stopping and starting it, so its job is
+        # a restart too. A reboot needs neither: the daemon keeps its state.
+        stopIfChanged = false;
+        serviceConfig.ExecStop = "${pkgs.writeShellScript "mullvad-stop" ''
+          if ${pkgs.systemd}/bin/systemctl list-jobs --no-legend mullvad-daemon.service \
+              | ${pkgs.gnugrep}/bin/grep -qw restart; then
+            exec ${mullvad}/bin/mullvad-setup prepare-restart
+          fi
+        ''}";
       };
 
       # Settings that must hold before any connect. Mullvad keeps them in
