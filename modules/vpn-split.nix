@@ -183,9 +183,12 @@ in
       default = "log";
       description = ''
         A new unmarked connection into the range whose address isn't in the
-        main sets either. "log": log it as vpn-split-unknown (journalctl -k
-        -g vpn-split-unknown) and let it through. "reject": also refuse it.
-        Roll out with "log" first to find names missing from main.names.
+        main sets either. "log": log it as "vpn-split-unknown:" and let it
+        through. "reject": refuse it (EHOSTUNREACH) and log it as
+        "vpn-split-unknown-rejected:". Both match
+        `journalctl _TRANSPORT=kernel -g vpn-split-unknown` (all boots;
+        `journalctl -k` reads only the current one). Roll out with "log"
+        first to find names missing from main.names.
       '';
     };
     tailscale = {
@@ -304,7 +307,10 @@ in
           # public address. Refused under either policy, and not logged (one
           # every few seconds).
           meta mark & ${tailscaleBypassMark} == ${tailscaleBypassMark} counter reject with icmpx admin-prohibited
-          limit rate 20/minute burst 20 packets log prefix "vpn-split-unknown: " level warn
+          # The prefix says what happened: "vpn-split-unknown-rejected: "
+          # under "reject" (the connection failed with EHOSTUNREACH),
+          # "vpn-split-unknown: " under "log" (it went through).
+          limit rate 20/minute burst 20 packets log prefix "vpn-split-unknown${lib.optionalString (cfg.unknownPolicy == "reject") "-rejected"}: " level warn
           counter${lib.optionalString (cfg.unknownPolicy == "reject") " reject with icmpx admin-prohibited"}
         }
 
