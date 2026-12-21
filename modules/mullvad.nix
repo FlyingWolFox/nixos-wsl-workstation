@@ -30,7 +30,7 @@
 #     through eth0 (needs Mullvad's split-tunnel rules, i.e. a cgroup it
 #     can use: it mounts net_cls itself).
 #
-# DNS: /etc/resolv.conf stays 127.0.0.1 (vpn-split's dnsmasq). The daemon
+# DNS: /etc/resolv.conf stays 10.53.0.1 (vpn-split's dnsmasq). The daemon
 # runs with TALPID_DNS_MODULE=resolvconf and finds `mullvadResolvconf`
 # below first on its PATH: instead of touching resolv.conf, it makes
 # Mullvad's resolvers dnsmasq's default upstream while connected (through
@@ -157,7 +157,10 @@ in
       services.mullvadCoexist.allowInterfaces =
         lib.optional config.services.tailscale.enable config.services.tailscale.interfaceName
         ++ lib.optionals (options.services ? awsVpnSaml)
-          (lib.mapAttrsToList (_: p: p.dev) config.services.awsVpnSaml.profiles);
+          (lib.mapAttrsToList (_: p: p.dev) config.services.awsVpnSaml.profiles)
+        # WSL mirrored networking's second loopback (see wsl-host.nix):
+        # without it Mullvad rejects all 127.0.0.1 traffic (EPERM).
+        ++ [ "loopback0" ];
 
       systemd.services.mullvad-daemon = {
         environment = {
@@ -196,6 +199,11 @@ in
             sleep 1
           done
           ${mullvad}/bin/mullvad lan set allow
+          # IPv6 through the tunnel too. Under WSL's mirrored networking this
+          # side has Windows' global IPv6, which programs prefer; with IPv6
+          # off in the tunnel Mullvad's firewall rejects it (no fallback for
+          # ping and the like).
+          ${mullvad}/bin/mullvad tunnel set ipv6 on
         '';
         path = [ pkgs.coreutils ];
       };

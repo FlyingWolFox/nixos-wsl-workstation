@@ -4,10 +4,10 @@
 # routing by subnet can't separate them. networking.vpnSplit routes by the
 # name a program looked up instead:
 #
-#   - A host dnsmasq on 127.0.0.1 resolves everything. When a name listed
-#     under tailscale.names resolves, dnsmasq adds the address to the nft set
-#     tsdns before it answers, so the set is filled before the program's
-#     first packet. Names under main.names fill maindns the same way.
+#   - A host dnsmasq (127.0.0.1 and 10.53.0.1) resolves everything. When a
+#     name listed under tailscale.names resolves, dnsmasq adds the address to
+#     the nft set tsdns before it answers, so the set is filled before the
+#     program's first packet. Names under main.names fill maindns the same way.
 #   - A new connection into the range whose address is in a Tailscale set
 #     gets a conntrack mark. Every packet of it carries the mark, so the
 #     connection keeps its route even after the set entry expires.
@@ -352,7 +352,10 @@ in
     # A second nameserver would let a lookup skip the sets and send a
     # Tailscale-side name to the main side.
     wsl.wslConf.network.generateResolvConf = lib.mkIf cfg.cutover false;
-    networking.nameservers = lib.mkIf cfg.cutover [ "127.0.0.1" ];
+    # containerResolver, not 127.0.0.1: under WSL's mirrored networking,
+    # queries to 127.0.0.1 go out through loopback0 to Windows and back;
+    # 10.53.0.1 is the same dnsmasq, on lo.
+    networking.nameservers = lib.mkIf cfg.cutover [ containerResolver ];
     # While WSL managed it, /etc/resolv.conf was a link to /mnt/wsl/resolv.conf,
     # which every WSL distro shares. openresolv writes through that link (and
     # its chgrp/chmod follow it). Two units run it (resolvconf and

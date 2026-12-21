@@ -14,6 +14,13 @@
   # boots because the WSLInterop binfmt entry was missing; register it here.
   wsl.interop.register = true;
 
+  # Mirrored networking routes this side's TCP and UDP to 127.0.0.1 out
+  # through loopback0 (rules "ipproto tcp/udp lookup 127"), and Windows hands
+  # it back on loopback0, so even a local process's connection to 127.0.0.1
+  # arrives there. Trusted like lo: what reaches it is Windows' localhost,
+  # which NAT mode's localhost forwarding let in as well. Absent under NAT.
+  networking.firewall.trustedInterfaces = [ "loopback0" ];
+
   # systemd-shutdown flushes every binfmt_misc entry (writes -1 to
   # /proc/sys/fs/binfmt_misc/status) unless that mount is read-only. In WSL
   # the entries are shared by all distros, so a completed NixOS shutdown
