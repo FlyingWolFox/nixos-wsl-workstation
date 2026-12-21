@@ -322,10 +322,14 @@ in
 
   # Syncthing as a user service, its config mutable in
   # ~/.local/state/syncthing like on any desktop: devices and folders are
-  # set up in its GUI (http://127.0.0.1:8384), not here. Put an existing
+  # set up in its GUI (http://127.0.0.1:8385), not here. Put an existing
   # identity's cert.pem and key.pem there before the first start to keep
   # its device ID.
   services.syncthing.enable = true;
+  # Not the default 8384: under WSL's mirrored networking this side shares
+  # 127.0.0.1 with Windows, where Windows' own Syncthing holds 8384 (the
+  # GUI then fails with "address already in use" and Syncthing exits).
+  services.syncthing.guiAddress = "127.0.0.1:8385";
 
   xdg.dataFile."applications/thunderbird.desktop".source = thunderbirdMenuEntry;
 }
