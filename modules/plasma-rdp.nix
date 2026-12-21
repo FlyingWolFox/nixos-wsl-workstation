@@ -583,7 +583,7 @@ in
       if mountpoint -q ${sharedMemoryDir}; then shm=(--shared-memory ${sharedMemoryDir}); fi
       krdpserver --plasma --virtual-monitor ${toString width}x${toString height}@1 "''${shm[@]}" \
         --username ${user} --password "$(cat "$dir/password")" \
-        --address 0.0.0.0 --port ${toString rdpPort} --vsock-port ${toString rdpVsockPort} \
+        --address 127.0.0.1 --port ${toString rdpPort} --vsock-port ${toString rdpVsockPort} \
         --keys-vsock-port ${toString rdpKeysPort} \
         --certificate "$dir/server.crt" --certificate-key "$dir/server.key" &
       pid=$!
@@ -632,10 +632,11 @@ in
     };
   };
 
-  # Only Windows can reach this: WSL's NAT forwards localhost from the host and
-  # nothing from the LAN. Binding 0.0.0.0 rather than 127.0.0.1 because the
-  # localhost relay arrives on eth0, not lo.
-  networking.firewall.allowedTCPPorts = [ rdpPort ];
+  # TCP on 127.0.0.1 only. Under WSL's mirrored networking Windows' and this
+  # side's 127.0.0.1 are shared (through loopback0, trusted in wsl-host.nix),
+  # so `mstsc /v:localhost:3390` reaches it and the LAN doesn't. Under NAT
+  # the localhost relay arrived on eth0 instead, which needed 0.0.0.0 and an
+  # open port. plasma-rdp-connect uses the vsock port either way.
 
   environment.systemPackages = [
     (pkgs.writeShellApplication {

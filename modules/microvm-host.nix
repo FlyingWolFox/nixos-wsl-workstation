@@ -84,8 +84,8 @@ in
       type = lib.types.listOf lib.types.str;
       default = [ ];
       description = ''
-        Interfaces besides eth0 and tailscale0 that granted traffic leaves
-        through (VPN tunnels). VM traffic is masqueraded on them.
+        Interfaces besides the uplink and tailscale0 that granted traffic
+        leaves through (VPN tunnels). VM traffic is masqueraded on them.
       '';
     };
   };
@@ -95,8 +95,10 @@ in
   agentVms.networks = {
     # Your LAN (and phone hotspots that use 192.168.x).
     "lan" = "192.168.0.0/16";
-    # The Windows host and WSL's NAT subnet (eth0's /20), plus Windows'
-    # own VPN adapters.
+    # Under WSL's NAT: the Windows host and the NAT subnet (eth0's /20),
+    # plus Windows' own VPN adapters. Under mirrored networking the Windows
+    # host shares the LAN address ("lan"); this range then holds no Windows
+    # address (the AWS tunnels' /27s fall inside it).
     "windows" = "172.16.0.0/12";
     # Other tailnet nodes, not the networks they route.
     "tailnet" = "100.64.0.0/10";
@@ -168,13 +170,17 @@ in
   };
 
   ###########################################################################
-  # Egress: NAT out through WSL's eth0
+  # Egress: NAT out through whichever interface the route picks
   ###########################################################################
 
+  # No externalInterface: VM traffic is masqueraded on every interface it
+  # leaves by. Under WSL's NAT that was eth0; mirrored networking names its
+  # interfaces after Windows' adapters (the Wi-Fi came up as eth1 on one
+  # boot), so a fixed name breaks.
   networking.nat = {
     enable = true;
     internalInterfaces = [ bridge ];
-    externalInterface = "eth0";
+    externalInterface = null;
   };
 
   ###########################################################################
@@ -249,8 +255,8 @@ ${lib.concatStrings (lib.mapAttrsToList (net: range: ''
           counter log prefix "agent-private-drop: " level info drop
       }
 
-      # The NAT below only covers eth0. A VM granted networks behind a VPN
-      # tunnel or the tailnet needs the same (agentVms.vpnInterfaces).
+      # networking.nat below masquerades on every interface already; this
+      # names the tunnels (agentVms.vpnInterfaces) explicitly as well.
       chain postrouting {
         type nat hook postrouting priority srcnat; policy accept;
         iifname "${bridge}" oifname { ${lib.concatMapStringsSep ", " (i: ''"${i}"'') cfg.vpnInterfaces} } masquerade
@@ -297,15 +303,18 @@ ${lib.concatStrings (lib.mapAttrsToList (net: range: ''
   # Reachability from Windows
   ###########################################################################
 
-  # A real listening socket, not a DNAT rule: WSL2's localhost relay forwards
-  # to sockets listening inside the WSL VM, and a netfilter rule is not one.
-  # VS Code Remote-SSH on Windows then targets localhost:<port>.
+  # A real listening socket, not a DNAT rule: Windows reaches sockets
+  # listening inside the WSL VM, and a netfilter rule is not one. VS Code
+  # Remote-SSH on Windows then targets localhost:<port>. On 127.0.0.1: under
+  # WSL's mirrored networking Windows' 127.0.0.1 reaches it through loopback0
+  # (trusted in wsl-host.nix) and the LAN doesn't. Under NAT the localhost
+  # relay arrived on eth0, which needed 0.0.0.0 and an open port.
   systemd.sockets = lib.mapAttrs'
     (name: vm: {
       name = "agent-ssh-${name}";
       value = {
         description = "SSH proxy socket for agent VM ${name}";
-        listenStreams = [ "0.0.0.0:${toString (sshPort vm)}" ];
+        listenStreams = [ "127.0.0.1:${toString (sshPort vm)}" ];
         wantedBy = [ "sockets.target" ];
       };
     })
@@ -350,10 +359,6 @@ ${lib.concatStrings (lib.mapAttrsToList (net: range: ''
       };
     })
     exposedPorts);
-
-  # The proxies listen on all interfaces so the WSL relay can reach them.
-  networking.firewall.allowedTCPPorts =
-    lib.mapAttrsToList (_name: vm: sshPort vm) registry;
 
   # A port granted to one VM, marked by agent-egress's input chain. Other
   # VMs (and everything else) still meet the firewall.
