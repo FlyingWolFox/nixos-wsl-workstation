@@ -174,6 +174,13 @@ in
         # A stopped daemon doesn't reset DNS (after a crash it never runs
         # the reset): give dnsmasq its normal upstream back.
         serviceConfig.ExecStopPost = "${pkgs.writeShellScript "mullvad-dns-reset" resetUpstream}";
+        # What Mullvad's own packages run before restarting the daemon: it
+        # saves the target state (connected or not) and blocks until the next
+        # daemon takes over. Without it a restart (a switch that changes this
+        # unit) came back disconnected, silently. Side effect: after a plain
+        # `systemctl stop` the block stays until the daemon starts again or
+        # `mullvad-setup reset-firewall`.
+        serviceConfig.ExecStop = "${mullvad}/bin/mullvad-setup prepare-restart";
       };
 
       # Settings that must hold before any connect. Mullvad keeps them in
