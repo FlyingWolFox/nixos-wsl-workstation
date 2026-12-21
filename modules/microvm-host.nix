@@ -113,12 +113,14 @@ in
     name = "agent-${name}";
     value = {
       inherit (cfg) flake updateFlake;
+      # Manual start: these are per-project sandboxes, not boot-time
+      # services.  systemctl start microvm@agent-example
+      # Per VM: its default (true) adds it to microvm.autostart, a list that
+      # merges, so `microvm.autostart = [ ]` alone didn't keep it out of
+      # microvms.target.
+      autostart = false;
     };
   }) registry;
-
-  # Manual start: these are per-project sandboxes, not boot-time services.
-  #   systemctl start microvm@agent-example
-  microvm.autostart = [ ];
 
   ###########################################################################
   # Bridge
